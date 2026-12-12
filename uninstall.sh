@@ -1,0 +1,132 @@
+#!/bin/bash
+# SLSsteam 回滚脚本（LD_PRELOAD 型方案）
+#
+# 本方案不包装 steam，因此卸载时：
+#   - 不动 steamrtarm64/steam（它一直是原版 ELF）
+#   - 从 droiddeck-env 里摘掉本项目的 4 行
+#   - 删除两个注入库与相关状态文件
+set -euo pipefail
+
+HERE="$(cd "$(dirname "$0")" && pwd)"
+HOME_DIR="${HOME:-/root}"
+STEAM_ROOT="$HOME_DIR/.local/share/Steam"
+RT="$STEAM_ROOT/steamrtarm64"
+CFG="$HOME_DIR/.config/SLSsteam"
+OVERRIDE_FILE="$HOME_DIR/.config/slssteam-decky/host-prefix"
+
+log() { printf '%s\n' "$*"; }
+
+# ---------- 1) 定位宿主 linuxfs 前缀（与 install.sh 同逻辑，精简版） ----------
+HOST_PREFIX=""
+
+try_prefix() {
+  [ -n "$HOST_PREFIX" ] && return 0
+  local got
+  got="$(printf '%s' "${1:-}" | sed -n 's#.*\(/data/data/[^/]*/files/linuxfs\).*#\1#p' | head -n1)"
+  [ -n "$got" ] && HOST_PREFIX="$got"
+  return 0
+}
+
+try_prefix "${SLSSTEAM_HOST_PREFIX:-}"
+try_prefix "${1:-}"
+if [ -r "$OVERRIDE_FILE" ]; then
+  try_prefix "$(cat "$OVERRIDE_FILE" 2>/dev/null || true)"
+fi
+for v in "${PROOT_TMP_DIR:-}" "${PROOT_LOADER:-}"; do
+  try_prefix "$v"
+done
+if [ -z "$HOST_PREFIX" ] && [ -r /proc/self/environ ]; then
+  while IFS= read -r line; do
+    try_prefix "$line"
+    [ -n "$HOST_PREFIX" ] && break
+  done < <(tr '\0' '\n' < /proc/self/environ 2>/dev/null || true)
+fi
+if [ -z "$HOST_PREFIX" ]; then
+  for pkg in "${SLSSTEAM_PKG:-}" com.antutu.benchmark.full com.droiddeck.launcher; do
+    [ -n "$pkg" ] || continue
+    if [ -d "/data/data/$pkg/files/linuxfs" ]; then
+      HOST_PREFIX="/data/data/$pkg/files/linuxfs"
+      break
+    fi
+  done
+fi
+
+# ---------- 2) 从 droiddeck-env 摘掉本项目写入的 4 行 ----------
+if [ -n "$HOST_PREFIX" ]; then
+  # 与 install.sh 保持一致：DroidDeck 读的是 getExternalFilesDir(null)/droiddeck-env，
+  # 即 /storage/emulated/0/Android/data/<pkg>/files/droiddeck-env（guest 内 = /root/Storage 下）。
+  PKG="$(printf '%s' "$HOST_PREFIX" | sed -n 's#^/data/data/\([^/]*\)/.*#\1#p')"
+  ENV_FILE=""
+  for cand in \
+    "/root/Storage/Android/data/$PKG/files/droiddeck-env" \
+    "/storage/emulated/0/Android/data/$PKG/files/droiddeck-env"
+  do
+    if [ -f "$cand" ]; then
+      ENV_FILE="$cand"
+      break
+    fi
+  done
+  # 兜底：内部 files 目录（历史错误位置，可能仍残留）
+  if [ -z "$ENV_FILE" ] && [ -f "/data/data/$PKG/files/droiddeck-env" ]; then
+    ENV_FILE="/data/data/$PKG/files/droiddeck-env"
+  fi
+  if [ -n "$ENV_FILE" ] && [ -f "$ENV_FILE" ]; then
+    tmp="$(mktemp)"
+    grep -v -E '^(LD_AUDIT|SLSSTEAM_CONFIG_DIR|SLSSTEAM_LOG|LD_PRELOAD)=' "$ENV_FILE" > "$tmp" || true
+    cat "$tmp" > "$ENV_FILE"
+    rm -f "$tmp"
+    log "已从 droiddeck-env 摘除注入项：$ENV_FILE"
+    if [ -s "$ENV_FILE" ]; then
+      log "---- 剩余内容 ----"
+      sed 's/^/     /' "$ENV_FILE"
+    else
+      log "droiddeck-env 已空（无其他变量）"
+    fi
+  else
+    log "未找到 droiddeck-env（外部私有目录与内部 files 均不存在）"
+  fi
+else
+  log "警告：无法定位宿主 linuxfs，跳过 droiddeck-env 清理"
+  log "       请手动删除 droiddeck-env 中以 LD_AUDIT / SLSSTEAM_ / LD_PRELOAD 开头的行"
+fi
+
+# ---------- 3) 删除注入库与日志 ----------
+rm -f "$HOME_DIR/.local/share/SLSsteam/SLSsteam.so"
+rm -f "$HOME_DIR/libddcef-soft.so"
+rm -f "$HOME_DIR/.SLSsteam.log"
+rm -f "$HOME_DIR/ddcef-soft.log"
+log "已删除 SLSsteam.so、libddcef-soft.so 与两份日志"
+
+# ---------- 4) steam 不需要还原，仅做状态检查 ----------
+if [ -f "$RT/steam" ]; then
+  sm="$(head -c4 "$RT/steam" 2>/dev/null | od -An -tx1 | tr -d ' \n')"
+  if [ "$sm" = "7f454c46" ]; then
+    log "steam 是原版 ELF，无需还原"
+  else
+    log "警告：steam 不是 ELF（前 4 字节=$sm），可能是旧版 wrapper 残留"
+    if [ -x "$RT/steam.real" ] && [ "$(head -c4 "$RT/steam.real" 2>/dev/null | od -An -tx1 | tr -d ' \n')" = "7f454c46" ]; then
+      mv -f "$RT/steam.real" "$RT/steam"
+      chmod 755 "$RT/steam"
+      log "已从 steam.real 恢复原版 steam（清理历史 wrapper 残留）"
+    else
+      log "无可用 steam.real 备份，请从 DroidDeck 重新拉取 Steam 客户端"
+    fi
+  fi
+fi
+
+# ---------- 5) 清理 DroidDeck 状态标记 ----------
+rm -f "$STEAM_ROOT/steam.cfg"
+rm -f "$STEAM_ROOT/package/droiddeck-unconfirmed"
+rm -f "$HOME_DIR/.config/droiddeck/steam-channel"
+rm -f "$HOME_DIR/.dd-steam-repair" "$HOME_DIR/.slssteam-disabled"
+log "已清理 steam.cfg / repaired / steam-channel / 触发文件"
+
+# ---------- 6) 保留用户配置 ----------
+if [ -f "$CFG/config.yaml" ]; then
+  log "配置已保留：$CFG/config.yaml"
+  log "  如需彻底清理：rm -rf $CFG"
+fi
+
+log ""
+log "卸载完成。请完全退出并重新启动 Steam 会话。"
+log "注意：本次卸载不会删除 $HOME_DIR/.local/share/Steam 下的游戏文件。"

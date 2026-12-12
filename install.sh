@@ -1,0 +1,331 @@
+#!/bin/bash
+# SLSsteam 部署脚本（由 Decky 插件后端以 root 在 proot guest 内调用）
+# 作用：确保 steam 是原版 ELF、部署两个注入库、写入 droiddeck-env 四行、
+#      放置 config.yaml 与防 repair 状态文件，并做基本校验。
+#
+# 所有输出同时写入 install.log，便于没有桌面时离线排查。
+set -euo pipefail
+
+HERE="$(cd "$(dirname "$0")" && pwd)"
+HOME_DIR="${HOME:-/root}"
+STEAM_ROOT="$HOME_DIR/.local/share/Steam"
+RT="$STEAM_ROOT/steamrtarm64"
+CFG="$HOME_DIR/.config/SLSsteam"
+SO_DST="$HOME_DIR/.local/share/SLSsteam/SLSsteam.so"
+SO_SRC="${SLSSTEAM_SO:-$HERE/bin/SLSsteam.so}"
+OVERRIDE_FILE="$HOME_DIR/.config/slssteam-decky/host-prefix"
+INSTALL_LOG="$HERE/install.log"
+
+# 每次运行重建日志，带时间戳，便于判断是否本次执行
+: > "$INSTALL_LOG"
+printf '===== %s =====\n' "$(date '+%F %T')" >> "$INSTALL_LOG"
+printf 'HERE=%s\nHOME=%s\n' "$HERE" "$HOME_DIR" >> "$INSTALL_LOG"
+
+log() {
+  printf '%s\n' "$*"
+  printf '%s\n' "$*" >> "$INSTALL_LOG"
+}
+fail() {
+  printf 'ERROR: %s\n' "$*" >&2
+  printf 'ERROR: %s\n' "$*" >> "$INSTALL_LOG"
+  printf '\n----- install.log 位置 -----\n' >&2
+  printf '%s\n' "$INSTALL_LOG" >&2
+  exit 1
+}
+
+# ---------- 1) 定位宿主 linuxfs 前缀 ----------
+HOST_PREFIX=""
+
+try_prefix() {
+  [ -n "$HOST_PREFIX" ] && return 0
+  local got
+  got="$(printf '%s' "${1:-}" | sed -n 's#.*\(/data/data/[^/]*/files/linuxfs\).*#\1#p' | head -n1)"
+  if [ -n "$got" ]; then
+    HOST_PREFIX="$got"
+  fi
+  return 0
+}
+
+# 1.1 环境变量（插件后端会注入）
+try_prefix "${SLSSTEAM_HOST_PREFIX:-}"
+# 1.2 命令行参数
+try_prefix "${1:-}"
+# 1.3 用户手动指定的覆盖文件
+if [ -r "$OVERRIDE_FILE" ]; then
+  try_prefix "$(cat "$OVERRIDE_FILE" 2>/dev/null || true)"
+fi
+# 1.4 proot 相关环境变量
+for v in "${PROOT_TMP_DIR:-}" "${PROOT_LOADER:-}"; do
+  try_prefix "$v"
+done
+# 1.5 遍历进程环境
+if [ -z "$HOST_PREFIX" ] && [ -r /proc/self/environ ]; then
+  while IFS= read -r line; do
+    try_prefix "$line"
+    [ -n "$HOST_PREFIX" ] && break
+  done < <(tr '\0' '\n' < /proc/self/environ 2>/dev/null || true)
+fi
+# 1.6 mountinfo
+if [ -z "$HOST_PREFIX" ] && [ -r /proc/self/mountinfo ]; then
+  try_prefix "$(sed -n 's#.*\(/data/data/[^ ]*/files/linuxfs\).*#\1#p' /proc/self/mountinfo 2>/dev/null | head -n1 || true)"
+fi
+# 1.7 已知包名兜底
+if [ -z "$HOST_PREFIX" ]; then
+  for pkg in "${SLSSTEAM_PKG:-}" com.antutu.benchmark.full com.droiddeck.launcher; do
+    [ -n "$pkg" ] || continue
+    if [ -d "/data/data/$pkg/files/linuxfs" ]; then
+      HOST_PREFIX="/data/data/$pkg/files/linuxfs"
+      break
+    fi
+  done
+fi
+if [ -z "$HOST_PREFIX" ]; then
+  cat >&2 <<'MSG'
+ERROR: 无法自动定位宿主 linuxfs 目录。
+请在 DroidDeck 终端执行一次（把 <包名> 换成 DroidDeck 的实际包名）：
+  mkdir -p ~/.config/slssteam-decky
+  echo /data/data/<包名>/files/linuxfs > ~/.config/slssteam-decky/host-prefix
+然后回到本插件重新点击“安装 / 修复”。
+MSG
+  exit 1
+fi
+log "HOST_PREFIX=$HOST_PREFIX"
+
+# ---------- 2) 检查 Steam 是否已安装 ----------
+[ -f "$RT/steam" ] || fail "未找到 $RT/steam。请先在 DroidDeck 中启动一次 Steam，等待客户端安装完成并退出后重试。"
+
+# ---------- 3) 确保 steam 是原版 ELF（自动从旧版 wrapper 恢复） ----------
+# 本方案不包装 steam：steam 必须保持原版 ELF，靠 LD_PRELOAD + argv 改写实现，
+# 这样进程名始终是 steam，DroidDeck 的严格 strcmp(name,"steam") 才能通过，
+# deck 模式的 A/B/X/Y 与方向键才正常。
+#
+# 旧版 wrapper 方案会把 steam 改名成 steam.real 并写入 bash 脚本。
+# 检测到这种状态时，本脚本自动把 steam.real 换回来，无需用户手动操作。
+magic="$(head -c4 "$RT/steam" 2>/dev/null | od -An -tx1 | tr -d ' \n')"
+
+if [ "$magic" != "7f454c46" ]; then
+  log "检测到 steam 不是原版 ELF（前 4 字节=$magic），尝试从旧版 wrapper 恢复"
+
+  real_magic="$(head -c4 "$RT/steam.real" 2>/dev/null | od -An -tx1 | tr -d ' \n')"
+  if [ "$real_magic" = "7f454c46" ]; then
+    # 先把 wrapper 挪走留档，再把原版换回来（都用 rename，避免截断正在使用的 inode）
+    mv -f "$RT/steam" "$RT/steam.wrapper.bak" 2>/dev/null || rm -f "$RT/steam"
+    mv -f "$RT/steam.real" "$RT/steam"
+    chmod 755 "$RT/steam"
+    log "已恢复原版 ELF：steam.real -> steam（旧 wrapper 留存为 steam.wrapper.bak）"
+
+    magic="$(head -c4 "$RT/steam" 2>/dev/null | od -An -tx1 | tr -d ' \n')"
+    if [ "$magic" != "7f454c46" ]; then
+      fail "恢复后 steam 仍不是 ELF（前 4 字节=$magic），请检查文件系统"
+    fi
+  else
+    cat >&2 <<'MSG'
+ERROR: steam 不是原版 ELF，且 steam.real 也不是 ELF，无法自动恢复。
+       本方案要求 steam 保持原版 ELF（不包装）。
+
+处理方式：
+  1) 从 DroidDeck 重新拉取一份 Steam 客户端（会重新下载原版 steam）
+  2) 然后重新点击「安装 / 修复」
+MSG
+    fail "无法自动恢复 steam"
+  fi
+else
+  log "steam 是原版 ELF，保持不变（本方案不包装 steam）"
+fi
+
+# ---------- 4) 部署 SLSsteam.so ----------
+[ -f "$SO_SRC" ] || fail "缺少 SLSsteam.so：$SO_SRC（应放在插件的 bin/ 目录）"
+mkdir -p "$(dirname "$SO_DST")"
+rm -f "$SO_DST"
+cp "$SO_SRC" "$SO_DST"
+chmod 755 "$SO_DST"
+log "已部署：$SO_DST"
+
+# ---------- 5) 部署 libddcef-soft.so + 写入 droiddeck-env ----------
+SOFT_SRC="${DDCEF_SOFT_SO:-$HERE/bin/libddcef-soft.so}"
+[ -f "$SOFT_SRC" ] || fail "缺少 libddcef-soft.so：$SOFT_SRC（应放在插件的 bin/ 目录）"
+
+SOFT_DST="$HOME_DIR/libddcef-soft.so"
+rm -f "$SOFT_DST"
+cp "$SOFT_SRC" "$SOFT_DST"
+chmod 755 "$SOFT_DST"
+log "已部署：$SOFT_DST"
+
+# droiddeck-env 的真实位置。
+#
+# DroidDeck 读的是 context.getExternalFilesDir(null) / "droiddeck-env"，即
+#   /storage/emulated/0/Android/data/<包名>/files/droiddeck-env
+# 在 proot guest 内，该目录通过 /root/Storage 绑定可见（SessionService.kt:1513-1514）。
+#
+# 注意：不是 /data/data/<包名>/files/droiddeck-env —— 那是 getFilesDir()（内部目录），
+# DroidDeck 根本不读。实测写在那里时，DroidDeck 日志连 "extra environment" 都不打印。
+PKG="$(printf '%s' "$HOST_PREFIX" | sed -n 's#^/data/data/\([^/]*\)/.*#\1#p')"
+[ -n "$PKG" ] || fail "无法从 HOST_PREFIX 解析包名：$HOST_PREFIX"
+log "PKG=$PKG"
+
+ENV_FILE=""
+ENV_TRY=""
+for cand in \
+  "/root/Storage/Android/data/$PKG/files/droiddeck-env" \
+  "/storage/emulated/0/Android/data/$PKG/files/droiddeck-env"
+do
+  dir="$(dirname "$cand")"
+  [ -d "$dir" ] || mkdir -p "$dir" 2>/dev/null || true
+  if [ -d "$dir" ] && [ -w "$dir" ]; then
+    ENV_FILE="$cand"
+    break
+  fi
+  ENV_TRY="$ENV_TRY
+  $cand（目录不存在或不可写）"
+done
+
+if [ -z "$ENV_FILE" ]; then
+  log "候选路径均不可用：$ENV_TRY"
+  fail "找不到可写的 droiddeck-env 位置。DroidDeck 只读 /storage/emulated/0/Android/data/$PKG/files/droiddeck-env（请确认 DroidDeck 已开启共享存储）"
+fi
+log "ENV_FILE=$ENV_FILE"
+
+# 清理历史写错的位置（内部 files 目录），避免误判
+for legacy in "/data/data/$PKG/files/droiddeck-env" "/data/data/$PKG/droiddeck-env"; do
+  if [ -f "$legacy" ]; then
+    rm -f "$legacy" 2>/dev/null && log "已清理历史错误位置：$legacy"
+  fi
+done
+
+# 需要写入的 4 行（均为宿主真实路径，DroidDeck 会映射后追加到预加载链）
+HOST_HOME="$HOST_PREFIX$HOME_DIR"
+L1="LD_AUDIT=$HOST_HOME/.local/share/SLSsteam/SLSsteam.so"
+L2="SLSSTEAM_CONFIG_DIR=$HOST_HOME/.config/SLSsteam"
+L3="SLSSTEAM_LOG=$HOST_HOME/.SLSsteam.log"
+L4="LD_PRELOAD=$HOST_HOME/libddcef-soft.so"
+
+# 备份一次（仅首次，保留原始状态）
+if [ -f "$ENV_FILE" ] && [ ! -f "$ENV_FILE.orig" ]; then
+  cp -a "$ENV_FILE" "$ENV_FILE.orig" 2>/dev/null || true
+  log "已备份原始 droiddeck-env -> $ENV_FILE.orig"
+fi
+
+# 幂等写入：先删掉本项目会写的 4 个键，再统一追加，避免重复行
+if [ -f "$ENV_FILE" ]; then
+  tmp="$(mktemp)"
+  grep -v -E '^(LD_AUDIT|SLSSTEAM_CONFIG_DIR|SLSSTEAM_LOG|LD_PRELOAD)=' "$ENV_FILE" > "$tmp" || true
+  cat "$tmp" > "$ENV_FILE"
+  rm -f "$tmp"
+fi
+{
+  printf '%s\n' "$L1"
+  printf '%s\n' "$L2"
+  printf '%s\n' "$L3"
+  printf '%s\n' "$L4"
+} >> "$ENV_FILE"
+chmod 660 "$ENV_FILE" 2>/dev/null || true
+log "已写入 droiddeck-env：$ENV_FILE"
+log "  $L1"
+log "  $L2"
+log "  $L3"
+log "  $L4"
+
+# 回读校验：4 个键缺任何一个都立刻失败，避免又一次"看似成功实则没写对"
+missing=""
+for key in LD_AUDIT SLSSTEAM_CONFIG_DIR SLSSTEAM_LOG LD_PRELOAD; do
+  grep -q "^$key=" "$ENV_FILE" 2>/dev/null || missing="$missing $key"
+done
+[ -z "$missing" ] || fail "droiddeck-env 写入不完整，缺少：$missing（文件：$ENV_FILE）"
+log "校验通过：4 个键均已在 $ENV_FILE"
+
+# ---------- 6) steam.cfg（阻止 bootstrapper 更新） ----------
+cat > "$STEAM_ROOT/steam.cfg" <<'EOF'
+BootStrapperInhibitAll=enable
+BootStrapperForceSelfUpdate=disable
+EOF
+log "已写入：$STEAM_ROOT/steam.cfg"
+
+# ---------- 7) config.yaml ----------
+mkdir -p "$CFG"
+if [ -f "$CFG/config.yaml" ] && [ "${SLSSTEAM_FORCE_CONFIG:-0}" != "1" ]; then
+  log "保留已有配置：$CFG/config.yaml（如需覆盖请设置 SLSSTEAM_FORCE_CONFIG=1）"
+elif [ -f "$HERE/config.yaml" ]; then
+  cp "$HERE/config.yaml" "$CFG/config.yaml"
+  log "已复制插件内配置：$CFG/config.yaml"
+else
+  cat > "$CFG/config.yaml" <<'EOF'
+# 由 SLSsteam Decky 插件生成的最小配置
+DisableFamilyShareLock: yes
+AdditionalApps:
+- 1145360
+LogLevels: 0x70
+EOF
+  log "警告：已写入最小 config.yaml，请按需补充 AdditionalApps（目标 AppId）"
+fi
+
+# ---------- 8) 防 repair 与通道锁定 ----------
+mkdir -p "$STEAM_ROOT/package" "$HOME_DIR/.config/droiddeck"
+printf 'repaired\n' > "$STEAM_ROOT/package/droiddeck-unconfirmed"
+printf 'stable\n' > "$HOME_DIR/.config/droiddeck/steam-channel"
+rm -f "$HOME_DIR/.dd-steam-repair" "$HOME_DIR/.slssteam-disabled"
+log "已写入 repaired / stable，并清理触发文件"
+
+# ---------- 9) 校验 ----------
+log "---- 校验 ----"
+verify_ok=0
+
+# 9.1 steam 必须仍是原版 ELF
+sm="$(head -c4 "$RT/steam" | od -An -tx1 | tr -d ' \n')"
+if [ "$sm" = "7f454c46" ]; then
+  log "[OK] steam 是原版 ELF（未被替换）"
+else
+  log "[FAIL] steam 前 4 字节=$sm，不是 ELF"
+  verify_ok=1
+fi
+
+# 9.2 两个 .so 必须存在且是 ELF
+for pair in "$SO_DST:SLSsteam.so" "$SOFT_DST:libddcef-soft.so"; do
+  p="${pair%%:*}"
+  n="${pair##*:}"
+  if [ -f "$p" ] && [ "$(head -c4 "$p" | od -An -tx1 | tr -d ' \n')" = "7f454c46" ]; then
+    log "[OK] $n 已部署（$(wc -c < "$p") 字节）"
+    if command -v md5sum >/dev/null 2>&1; then
+      md5sum "$p" | sed 's/^/     /'
+    fi
+  else
+    log "[FAIL] $n 缺失或不是 ELF：$p"
+    verify_ok=1
+  fi
+done
+
+# 9.3 droiddeck-env 必须含 4 个键且无重复
+if [ -f "$ENV_FILE" ]; then
+  for k in LD_AUDIT SLSSTEAM_CONFIG_DIR SLSSTEAM_LOG LD_PRELOAD; do
+    c="$(grep -c "^$k=" "$ENV_FILE" 2>/dev/null || printf '0')"
+    if [ "$c" = "1" ]; then
+      log "[OK] droiddeck-env 含 $k（1 行）"
+    else
+      log "[FAIL] droiddeck-env 中 $k 出现 $c 次（应为 1）"
+      verify_ok=1
+    fi
+  done
+  log "---- droiddeck-env 全文 ----"
+  sed 's/^/     /' "$ENV_FILE"
+else
+  log "[FAIL] 找不到 droiddeck-env：$ENV_FILE"
+  verify_ok=1
+fi
+
+# 9.4 SLSD 调试字符串（release 版应为 0）
+if [ -f "$SO_DST" ] && command -v grep >/dev/null 2>&1; then
+  log "SLSD 字符串计数（应为 0）：$(grep -ac SLSD "$SO_DST" 2>/dev/null || printf '0')"
+fi
+
+log "steam-channel：$(cat "$HOME_DIR/.config/droiddeck/steam-channel" 2>/dev/null || echo '(无)')"
+log "droiddeck-unconfirmed：$(head -n1 "$STEAM_ROOT/package/droiddeck-unconfirmed" 2>/dev/null || echo '(无)')"
+
+if [ "$verify_ok" -ne 0 ]; then
+  fail "校验未通过，见上方 [FAIL] 行。请勿启动 Steam，先修复再试。"
+fi
+
+log ""
+log "完成。请完全退出并重新启动 Steam 会话。"
+log "启动后可用以下命令验收："
+log "  ./droiddeck/verify.sh                      # 若已克隆源码仓库"
+log "  grep 'CEF -> software' $HOME_DIR/ddcef-soft.log   # argv 改写是否生效"
+log "  grep 'Loaded successfully' $HOME_DIR/.SLSsteam.log # SLS 是否注入成功"

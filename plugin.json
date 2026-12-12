@@ -1,0 +1,10 @@
+{
+  "name": "SLSsteam",
+  "author": "slssteam-decky",
+  "flags": ["root"],
+  "api_version": 1,
+  "publish": {
+    "tags": ["utility"],
+    "description": "在 DroidDeck（proot arm64 Steam）上安装与维护 SLSsteam 注入。仅限个人私有使用。"
+  }
+}

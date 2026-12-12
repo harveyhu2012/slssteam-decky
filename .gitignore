@@ -1,0 +1,24 @@
+# 依赖与构建产物
+node_modules/
+dist/
+*.log
+*.zip
+
+# Python 字节码缓存
+__pycache__/
+*.pyc
+*.pyo
+
+# 注入库二进制：由 sls-upstream/droiddeck/build.sh 在设备内构建后放入 bin/
+# 不要把 .so 提交到仓库（体积大，且是从上游源码构建出来的产物）
+bin/*.so
+bin/*.so.gz
+
+# 本机部署用的配置（含个人 appid），不进 Git
+config.yaml
+
+# 编辑器与系统临时文件
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
