@@ -33,7 +33,7 @@ $out    = Join-Path $parent 'slssteam-decky.zip'
 # 需要打包的顶层条目（不含 src / node_modules / pnpm-lock）
 $items = @('main.py', 'install.sh', 'uninstall.sh', 'toggle.sh',
            'plugin.json', 'package.json', 'config.yaml', 'README.md',
-           'dist', 'bin')
+           'auto-apps.lua', 'dist', 'bin')
 
 # 注入库下限：只用于识别明显的坏文件，实际大小随构建变化
 #   SLSsteam.so      现约 26 MB，下限 1 MB

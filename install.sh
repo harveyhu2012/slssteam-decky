@@ -251,11 +251,56 @@ else
   cat > "$CFG/config.yaml" <<'EOF'
 # 由 SLSsteam Decky 插件生成的最小配置
 DisableFamilyShareLock: yes
+Plugins: yes
 AdditionalApps:
-- 1145360
 LogLevels: 0x70
 EOF
-  log "警告：已写入最小 config.yaml，请按需补充 AdditionalApps（目标 AppId）"
+  log "警告：已写入最小 config.yaml（Plugins 已开启，AdditionalApps 留空由 auto-apps.lua 自动填充）"
+fi
+
+# ---------- 7.5) auto-apps.lua：启动时自动维护 AdditionalApps ----------
+# 设计：AdditionalApps 必须留空（列表由 auto-apps.lua 在启动时按
+#       「已安装 ∩ 未拥有」动态计算，仅改内存、不写盘）。
+#       因此这里顺手清掉已有配置里的 AdditionalApps 列表项。
+TMP_CFG="$(mktemp)"
+awk '
+  /^AdditionalApps:/ {
+    print "AdditionalApps:"
+    inblock = 1
+    next
+  }
+  inblock && /^[[:space:]]*-/ { next }
+  inblock && /^[[:space:]]*$/ { inblock = 0; print; next }
+  inblock { inblock = 0 }
+  { print }
+' "$CFG/config.yaml" > "$TMP_CFG"
+# 用 cat 写回而不是 mv：避免 proot 下 /tmp 与宿主机目录跨设备的 rename 失败
+cat "$TMP_CFG" > "$CFG/config.yaml"
+rm -f "$TMP_CFG"
+log "已清空 config.yaml 中的 AdditionalApps 列表（改由 auto-apps.lua 自动填充）"
+
+# Plugins 开关是 Lua 插件运行的硬门槛（lua.cpp:560），必须为 yes
+# 用临时文件改写而不是 sed -i，避免 Android/busybox 的差异
+if grep -q '^Plugins:' "$CFG/config.yaml"; then
+  TMP_CFG="$(mktemp)"
+  sed 's/^Plugins:.*/Plugins: yes/' "$CFG/config.yaml" > "$TMP_CFG"
+  cat "$TMP_CFG" > "$CFG/config.yaml"
+  rm -f "$TMP_CFG"
+else
+  printf 'Plugins: yes\n' >> "$CFG/config.yaml"
+fi
+log "已开启 Plugins: yes（$CFG/config.yaml）"
+
+if [ -f "$HERE/auto-apps.lua" ]; then
+  mkdir -p "$CFG/plugins"
+  rm -f "$CFG/plugins/auto-apps.lua"
+  cp "$HERE/auto-apps.lua" "$CFG/plugins/auto-apps.lua"
+  # SLS 的 Lua::fixPerms 会去掉 group/other 权限，这里直接用 700/600 最省事
+  chmod 700 "$CFG/plugins" 2>/dev/null || true
+  chmod 600 "$CFG/plugins/auto-apps.lua" 2>/dev/null || true
+  log "已部署 auto-apps.lua：$CFG/plugins/auto-apps.lua"
+else
+  log "提示：插件内缺少 auto-apps.lua，跳过自动维护 AdditionalApps"
 fi
 
 # ---------- 8) 防 repair 与通道锁定 ----------
@@ -292,6 +337,19 @@ for pair in "$SO_DST:SLSsteam.so" "$SOFT_DST:libddcef-soft.so"; do
     verify_ok=1
   fi
 done
+
+# 9.2.5 auto-apps.lua 与 Plugins 开关
+if [ -f "$CFG/plugins/auto-apps.lua" ]; then
+  log "[OK] auto-apps.lua 已部署：$CFG/plugins/auto-apps.lua"
+else
+  log "[提示] 未部署 auto-apps.lua（不会自动维护 AdditionalApps）"
+fi
+if grep -q '^Plugins: yes' "$CFG/config.yaml" 2>/dev/null; then
+  log "[OK] config.yaml 已开启 Plugins: yes"
+else
+  log "[FAIL] config.yaml 的 Plugins 不是 yes，Lua 插件不会执行"
+  verify_ok=1
+fi
 
 # 9.3 droiddeck-env 必须含 4 个键且无重复
 if [ -f "$ENV_FILE" ]; then

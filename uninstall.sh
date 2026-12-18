@@ -121,7 +121,14 @@ rm -f "$HOME_DIR/.config/droiddeck/steam-channel"
 rm -f "$HOME_DIR/.dd-steam-repair" "$HOME_DIR/.slssteam-disabled"
 log "已清理 steam.cfg / repaired / steam-channel / 触发文件"
 
-# ---------- 6) 保留用户配置 ----------
+# ---------- 6) 清理 auto-apps.lua 插件 ----------
+if [ -f "$CFG/plugins/auto-apps.lua" ]; then
+  rm -f "$CFG/plugins/auto-apps.lua"
+  rmdir "$CFG/plugins" 2>/dev/null || true
+  log "已删除 auto-apps.lua 插件（$CFG/plugins）"
+fi
+
+# ---------- 7) 保留用户配置 ----------
 if [ -f "$CFG/config.yaml" ]; then
   log "配置已保留：$CFG/config.yaml"
   log "  如需彻底清理：rm -rf $CFG"

@@ -210,6 +210,7 @@ slssteam-decky/
 │  └─ index.tsx         # 前端界面（改动后需重新 build）
 ├─ dist/
 │  └─ index.js          # 前端产物（打包必需）
+├─ auto-apps.lua        # Lua 插件：启动时自动把「已安装 ∩ 未拥有」写入 AdditionalApps（仅内存）
 ├─ install.sh           # 部署（写 droiddeck-env、放 .so、写防修复标记）
 ├─ uninstall.sh         # 回滚（摘 4 行、删 .so、清标记，保留 config.yaml）
 ├─ toggle.sh            # 手工启用/禁用（界面上没有入口，排障时用）

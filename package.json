@@ -1,6 +1,6 @@
 {
   "name": "slssteam-decky",
-  "version": "1.0.0",
+  "version": "1.0.4",
   "description": "SLSsteam installer plugin for DroidDeck (proot arm64 Steam)",
   "type": "module",
   "private": true,
