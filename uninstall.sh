@@ -21,8 +21,14 @@ HOST_PREFIX=""
 
 try_prefix() {
   [ -n "$HOST_PREFIX" ] && return 0
-  local got
+  local got pkg
   got="$(printf '%s' "${1:-}" | sed -n 's#.*\(/data/data/[^/]*/files/linuxfs\).*#\1#p' | head -n1)"
+  if [ -z "$got" ]; then
+    # DroidDeck guest 的 DDNATV_ROOT 是宿主 /data/user/0/<pkg>/files/linuxfs 形式，
+    # 归一化成 /data/data/<pkg>/files/linuxfs（宿主上 /data/data 与 /data/user/0 等价）
+    pkg="$(printf '%s' "${1:-}" | sed -n 's#.*/data/user/[0-9][0-9]*/\([^/]*\)/files/linuxfs.*#\1#p' | head -n1)"
+    [ -n "$pkg" ] && got="/data/data/$pkg/files/linuxfs"
+  fi
   [ -n "$got" ] && HOST_PREFIX="$got"
   return 0
 }
@@ -32,6 +38,7 @@ try_prefix "${1:-}"
 if [ -r "$OVERRIDE_FILE" ]; then
   try_prefix "$(cat "$OVERRIDE_FILE" 2>/dev/null || true)"
 fi
+try_prefix "${DDNATV_ROOT:-}"
 for v in "${PROOT_TMP_DIR:-}" "${PROOT_LOADER:-}"; do
   try_prefix "$v"
 done
@@ -42,9 +49,9 @@ if [ -z "$HOST_PREFIX" ] && [ -r /proc/self/environ ]; then
   done < <(tr '\0' '\n' < /proc/self/environ 2>/dev/null || true)
 fi
 if [ -z "$HOST_PREFIX" ]; then
-  for pkg in "${SLSSTEAM_PKG:-}" com.antutu.benchmark.full com.droiddeck.launcher; do
+  for pkg in "${SLSSTEAM_PKG:-}" com.antutu.benchmark.full com.ludashi.benchmark com.tencent.ig com.droiddeck.launcher; do
     [ -n "$pkg" ] || continue
-    if [ -d "/data/data/$pkg/files/linuxfs" ]; then
+    if [ -d "/data/data/$pkg/files/linuxfs" ] || [ -d "/data/user/0/$pkg/files/linuxfs" ]; then
       HOST_PREFIX="/data/data/$pkg/files/linuxfs"
       break
     fi

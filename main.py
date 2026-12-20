@@ -39,11 +39,43 @@ def _tail(path: str, limit: int = 8000) -> str:
         return ""
 
 
+# DroidDeck 的 4 个包名变体（tools/release/variants.txt）
+DD_PACKAGES = (
+    "com.antutu.benchmark.full",
+    "com.ludashi.benchmark",
+    "com.tencent.ig",
+    "com.droiddeck.launcher",
+)
+
+
+def _pkg_from_path(path: str) -> str:
+    """从一段路径里取 DroidDeck 包名（支持 /data/data/<pkg> 与 /data/user/<N>/<pkg>）。"""
+    try:
+        text = str(path or "")
+        marker = "/data/data/"
+        if marker in text:
+            name = text.rsplit(marker, 1)[1].split("/", 1)[0]
+            if name:
+                return name
+        marker = "/data/user/"
+        if marker in text:
+            parts = text.rsplit(marker, 1)[1].split("/")
+            if len(parts) >= 2 and parts[0].isdigit() and parts[1]:
+                return parts[1]
+    except Exception:  # noqa: BLE001
+        pass
+    return ""
+
+
 def _host_prefix() -> str:
     """定位宿主 linuxfs 前缀。
 
-    这段会 os.path.isdir 遍历 /data/data/<pkg>/...，在受限环境里可能被
-    SELinux 拒绝。整体用 try 包裹并逐一兜底，绝不能让 status() 抛异常，
+    顺序：① 用户手动覆盖文件 ② DroidDeck guest 环境变量 DDNATV_ROOT
+    （NativeGuest 注入的宿主路径 /data/user/0/<pkg>/files/linuxfs）
+    ③ 已知 4 个变体包名的 /data/data/<pkg>/files/linuxfs 与 /data/user/0/<pkg>/files/linuxfs。
+
+    这段会 os.path.isdir 遍历宿主路径，在受限环境里可能被 SELinux 拒绝。
+    整体用 try 包裹并逐一兜底，绝不能让 status() 抛异常，
     否则前端会拿到空对象、所有字段显示为 N、按钮变灰。
     """
     try:
@@ -53,8 +85,21 @@ def _host_prefix() -> str:
     except Exception:  # noqa: BLE001
         pass
 
-    for pkg in ("com.antutu.benchmark.full", "com.droiddeck.launcher"):
-        candidate = "/data/data/%s/files/linuxfs" % pkg
+    # DDNATV_ROOT 是 DroidDeck 自己注入的 rootfs 宿主路径，直接信任（不 stat：
+    # guest 内 /data/user/0/<pkg> 可能不可见，stat 会误判）
+    try:
+        env_root = (os.environ.get("DDNATV_ROOT") or "").strip()
+        if env_root and env_root.rstrip("/").endswith("/files/linuxfs"):
+            return env_root
+    except Exception:  # noqa: BLE001
+        pass
+
+    candidates = []
+    for pkg in DD_PACKAGES:
+        candidates.append("/data/data/%s/files/linuxfs" % pkg)
+        candidates.append("/data/user/0/%s/files/linuxfs" % pkg)
+
+    for candidate in candidates:
         try:
             if os.path.isdir(candidate):
                 return candidate
@@ -64,15 +109,8 @@ def _host_prefix() -> str:
 
 
 def _pkg_name() -> str:
-    """从 HOST_PREFIX（/data/data/<pkg>/files/linuxfs）里取出包名。"""
-    try:
-        prefix = _host_prefix()
-        if not prefix.startswith("/data/data/"):
-            return ""
-        rest = prefix[len("/data/data/"):]
-        return rest.split("/", 1)[0]
-    except Exception:  # noqa: BLE001
-        return ""
+    """从 HOST_PREFIX 里取出包名（兼容 /data/data/<pkg> 与 /data/user/<N>/<pkg>）。"""
+    return _pkg_from_path(_host_prefix())
 
 
 def _env_candidates() -> list:
@@ -91,6 +129,7 @@ def _env_candidates() -> list:
             "/root/Storage/Android/data/%s/files/droiddeck-env" % pkg,
             "/storage/emulated/0/Android/data/%s/files/droiddeck-env" % pkg,
             "/data/data/%s/files/droiddeck-env" % pkg,
+            "/data/user/0/%s/files/droiddeck-env" % pkg,
         ]
     except Exception:  # noqa: BLE001
         return []
@@ -121,9 +160,9 @@ def _run_script(script: str, timeout: int, extra_args: list = None) -> dict:
         return {"code": 127, "out": f"找不到脚本：{path}"}
 
     env = os.environ.copy()
-    override = _host_prefix_override()
-    if override:
-        env["SLSSTEAM_HOST_PREFIX"] = override
+    prefix = _host_prefix()
+    if prefix:
+        env["SLSSTEAM_HOST_PREFIX"] = prefix
 
     argv = ["bash", path]
     if extra_args:
