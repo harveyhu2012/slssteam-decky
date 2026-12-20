@@ -11,7 +11,7 @@
 ## 这个插件干什么
 
 它本身**不实现**任何注入逻辑，只做三件事：
- 
+
 1. 把预编译好的注入库放到设备上正确位置（`libsls-shim.so`、`SLSsteam.so`）
 2. 往 DroidDeck 的配置文件 `droiddeck-env` 里写入 4 个环境变量（`LD_AUDIT` 指向 `libsls-shim.so`；`LD_PRELOAD` 带上 DroidDeck 自己的 `libddnatv-hook.so`，原因见下文）
 3. 装好防 Steam 自我修复的状态标记
@@ -59,7 +59,7 @@ webhelper 里没有任何 SLSsteam 代码，CEF 保持原生 GPU 参数，大屏
 
 ### 设备侧（使用者）
 
-1. 把 `slssteam-decky.zip` 传到手机
+1. 把 `slssteam-decky-<时间戳>.zip` 传到手机
 2. DroidDeck → More → Decky → 插件 → **从 ZIP 安装**，确认第三方插件风险提示
 3. 重启 Steam 会话（让插件被加载）
 4. Quick Access → Decky → **SLSsteam**
@@ -71,18 +71,18 @@ webhelper 里没有任何 SLSsteam 代码，CEF 保持原生 GPU 参数，大屏
 
 ```powershell
 # 1) 先把两个 .so 放进插件 bin\ 目录（见下节）
-# 2) 打包
+# 2) 打包（首次需先 pnpm install 生成 node_modules）
 powershell -ExecutionPolicy Bypass -File slssteam-decky\pack-decky.ps1
-# 产物：d:\code\decksteamtools\slssteam-decky.zip
+# 产物：d:\code\decksteamtools\slssteam-decky-<yyyyMMdd-HHmmss-随机>.zip
 ```
 
-打包前请确保 `dist/index.js` 是最新的（改了 `src/index.tsx` 就要重新构建）：
+打包脚本会自动完成三件事（与 [`sff-dd-decky/pack.ps1`](../sff-dd-decky/pack.ps1) 对齐）：
 
-```bash
-cd slssteam-decky
-npm install     # 或 pnpm install
-npm run build   # 产出 dist/index.js
-```
+- 把 `package.json` 的 `version` 自动 patch +1（例如 `1.0.5` → `1.0.6`），DroidDeck 插件列表读取它作为显示版本；
+- 生成本次 `buildid`（本地时间 + 短随机后缀），写入 `src/index.tsx` 的 `BUILD_ID`，并同步更新 `VERSION`；
+- 调用 `pnpm run build` 重新生成 `dist/index.js`，保证「zip 文件名 == 面板显示的 build」。
+
+因此不再需要手工 `npm run build`；只需保证已装好 Node.js / pnpm 且执行过 `pnpm install`。打包回验会检查 zip 内 `dist/index.js` 含本次 buildid、`package.json` 版本为递增后的值。
 
 ---
 
@@ -113,7 +113,7 @@ cd /root/.../sls-upstream/droiddeck
 - 体积下限：`SLSsteam.so` ≥ 1 MB、`libsls-shim.so` ≥ 1 KB
   （只挡空文件/占位文件/错文件，**不写死精确大小**，所以重编后大小变化不会误报）
 - 必须是 aarch64 ELF（魔数 `7f454c46` + `e_machine=183`），防止误放成 x86_64 或文本文件
-- 打包后回验 zip 内条目大小与源文件一致
+- 打包后回验 zip 内条目大小与源文件一致，且 `dist/index.js` 含本次 buildid、`package.json` 为递增后的版本
 
 ---
 
@@ -125,6 +125,7 @@ cd /root/.../sls-upstream/droiddeck
 ┌─ 状态 ─────────────────────────────┐
 │ ✅ 运行中                          │
 │    SLS 注入已生效（CEF 走原生 GPU）  │
+│ SLSsteam v1.0.5 ｜ build 2026...   │
 └────────────────────────────────────┘
 ┌─ 操作 ─────────────────────────────┐
 │ [ 卸载（还原原版） ]   ← 已部署时   │
@@ -181,21 +182,21 @@ SLSSTEAM_CONFIG_DIR=/data/data/<包名>/files/linuxfs/root/.config/SLSsteam
 SLSSTEAM_LOG=/data/data/<包名>/files/linuxfs/root/.SLSsteam.log
 LD_PRELOAD=/data/data/<包名>/files/linuxfs/usr/lib/libddnatv-hook.so
 ```
- 
+
 > **踩过的坑**：DroidDeck 读的是 `context.getExternalFilesDir(null)`，即 `/storage/emulated/0/Android/data/<包名>/files/`。这**不是** `/data/data/<包名>/files/`（那是 `getFilesDir()` 内部目录）。写错位置时 DroidDeck 完全不读，日志里连 `extra environment` 都不会出现。
- 
+
 #### 为什么 `LD_PRELOAD` 必须再带上 `libddnatv-hook.so`
- 
+
 DroidDeck 的 native hook 在构造子进程环境时有一段守卫（0.8 的 `tools/nativeguest/hook/env.c:314`，0.7.11 同样是 `!has_preload` 判断）：
- 
+
 ```c
 const char *hook = (!has_preload && g_ddnatv_root[0] != '\0') ? ddnatv_hook_library(...) : NULL;
 ```
- 
+
 含义是：**只要用户环境里已经存在 `LD_PRELOAD`，DroidDeck 就不再自动把 `libddnatv-hook.so` 追加进去**。而 `droiddeck-env` 注入的 `LD_PRELOAD` 只会被合并进 `DDNATV_PRELOAD`（`libddsession.so` / `libfakeinput.so`）这一串，hook 本身会丢。hook 一丢，guest 的绝对路径翻译与 exec 拦截全部失效，Steam 会话直接启动失败（0.8 上表现为 `droiddeck-session` 退出码 141）。
- 
+
 因此 `install.sh` 会检测 `$HOST_PREFIX/usr/lib/libddnatv-hook.so` 是否存在，存在才把它拼到 `LD_PRELOAD` 末尾；不存在则保持旧行为。该逻辑同时适用于 0.7.x 与 0.8.x（0.7.11 的 hook 路径同为 `usr/lib/libddnatv-hook.so`，会话初始环境原本也是「preload + hook」共存），不会破坏 0.7 版。
- 
+
 写入后会**回读校验**：4 个键缺任何一个都直接失败；若 hook 文件存在，还会校验 `LD_PRELOAD` 确实包含 `libddnatv-hook.so`，不会留下半成品。
 
 脚本还会自动清理两个历史错误位置：`/data/data/<包名>/files/droiddeck-env` 和 `/data/data/<包名>/droiddeck-env`。
@@ -264,7 +265,7 @@ slssteam-decky/
 | （仅异常时出现的 `⚠ steam 不是原版 ELF` 行） | 不出现 | 出现即旧 wrapper 残留，点「安装」自动恢复 |
 
 ### 常见问题
- 
+
 | 现象 | 原因 | 处理 |
 |---|---|---|
 | 状态一直是 `⚪ 未安装` | 还没点「安装」 | 点「安装」，然后重启 Steam 会话 |
