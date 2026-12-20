@@ -11,36 +11,47 @@
 ## 这个插件干什么
 
 它本身**不实现**任何注入逻辑，只做三件事：
-
-1. 把两个预编译好的注入库放到设备上正确位置
-2. 往 DroidDeck 的配置文件 `droiddeck-env` 里写入 4 个环境变量
+ 
+1. 把预编译好的注入库放到设备上正确位置（`libsls-shim.so`、`SLSsteam.so`）
+2. 往 DroidDeck 的配置文件 `droiddeck-env` 里写入 4 个环境变量（`LD_AUDIT` 指向 `libsls-shim.so`；`LD_PRELOAD` 带上 DroidDeck 自己的 `libddnatv-hook.so`，原因见下文）
 3. 装好防 Steam 自我修复的状态标记
 
-真正干活的是 `sls-upstream` 仓库里编译出来的两个 `.so`：
+> **2026-12-20 起：方案从「SLSsteam.so 直接作 LD_AUDIT + libddcef-soft 软件 CEF」升级为「LD_AUDIT shim + 原生 GPU CEF」。**
+> 新方案修复了旧方案的两个问题：大屏/游戏内菜单/屏保严重闪烁（全软件 CEF 下 CEF 覆盖窗口 `WasHidden` 振荡）；
+> 以及 0.8 上游戏内虚拟手柄失效（`Lua::watcher`/`CConfig::watcher` 加载期 `inotify_init()` 挤占实例配额）。
+> 详见 `sls-upstream/droiddeck/README.md` 与 `sls-upstream/docs/history/注入方案排查记录.md` 的「十、2026-12-20」章节。
+
+真正干活的是 `sls-upstream` 仓库里编译出来的 `.so`：
 
 | 库 | 注入方式 | 作用 |
 |---|---|---|
-| `SLSsteam.so` | `LD_AUDIT` | 拦截 `dlsym(CreateInterface)`，接管 Steam 的授权判断 |
-| `libddcef-soft.so` | `LD_PRELOAD` | 改写 Steam 的启动参数，把 CEF 从 GPU 合成改成软件合成 |
+| `libsls-shim.so` | `LD_AUDIT` | 极简分发器：steamwebhelper 里完全 noop；其它进程 `dlopen` `SLSsteam.so` 并转发 `la_objopen/la_symbind64/la_objsearch/la_preinit` |
+| `SLSsteam.so` | 由 shim 在 steam 主进程 `dlopen` | 拦截 `dlsym(CreateInterface)`，接管 Steam 的授权判断（功能与旧方案一致） |
+| `libddnatv-hook.so`（DroidDeck 自带，不在插件 bin 中） | `LD_PRELOAD` | 做 guest 路径翻译与 exec 拦截；用户写了 `LD_PRELOAD` 时必须显式带上，否则 guest 起不来 |
+| ~~`libddcef-soft.so`~~ | ~~`LD_PRELOAD`~~ | **旧方案**：把 CEF 改成全软件合成；现在不再需要（CEF 走原生 GPU 参数） |
 
 ---
 
-## 为什么必须这样注入
+## 为什么这样注入
 
-这两点都不是设计选择，而是被环境逼出来的：
+**1. SLSsteam 需要的是 `LD_AUDIT` 的 `la_symbind64`**
+`SLSsteam.so` 要 hook 住 `dlsym(CreateInterface)`，`LD_PRELOAD` 拦不住动态符号解析，只有 `LD_AUDIT` 能做到。
 
-**1. SLSsteam 只能用 `LD_AUDIT`**
-`SLSsteam.so` 要实现的是 hook 住 `dlsym(CreateInterface)`。`LD_PRELOAD` 拦不住 `dlsym` 动态解析，只有 `LD_AUDIT` 的 `la_symbind64` 能做到。
+**2. 但不能让 webhelper 加载 `SLSsteam.so`**
+实测：只要 `LD_AUDIT` 指向 `SLSsteam.so`（哪怕把 `la_*` 回调全部旁路），`steamwebhelper` 的 CEF 都会出现
+`glXQueryExtensionsString returned NULL -> Failed to create GLES3 context`，GPU CEF 不可用；
+旧方案因此被逼把 CEF 改成全软件合成，结果大屏/菜单/屏保严重闪烁（`WasHidden` 约 120Hz 振荡）。
 
-**2. 但 `LD_AUDIT` 在场时，CEF 的 GPU 合成路径必定失败**
-所以必须把 CEF 切到软件合成。这件事只能改 Steam 的启动参数（`-cef-force-gpu` → `-cef-disable-gpu`、`-cef-use-gl=angle` → `-cef-disable-gpu-compositing`）。
+**3. 解法：`LD_AUDIT` 指向极小的 `libsls-shim.so`**
+shim 在 `steamwebhelper`（及其 renderer/utility/gpu 子进程）里完全 noop，等价于空 audit 库；
+在其它进程（steam 主进程、游戏启动器）里 `dlopen` `SLSsteam.so` 并转发 `la_*` 回调。
+webhelper 里没有任何 SLSsteam 代码，CEF 保持原生 GPU 参数，大屏不再闪烁。
 
-**3. 而改参数又不能靠包装脚本**
-早期方案是把 `steam` 改名成 `steam.real`，再放一个 bash 脚本冒充 `steam`。问题在于 DroidDeck 的手柄输入层是**严格按进程名 `strcmp(name, "steam")`** 匹配的，进程名一变，deck 模式的按键全部失效。
+**4. 不能靠包装脚本**
+早期方案把 `steam` 改名成 `steam.real` 并用 bash 脚本冒充 `steam`，但 DroidDeck 的手柄输入层是**严格按进程名 `strcmp(name, "steam")`** 匹配的，进程名一变，deck 模式的按键全部失效。
+现在 `steam` 始终是原版 ELF，进程名不变。
 
-`libddcef-soft.so` 的做法绕过了这个问题：它作为 `LD_PRELOAD` 在进程启动极早期运行，直接改写 `_dl_argv` 里的参数，**不 exec 新进程**，所以进程名始终是 `steam`。
-
-> 附带现象：`LD_AUDIT` 注入后 Steam 的 `buildid` 会变成 `0`。原因未知，但实测与"大屏能否载入"**没有因果关系**（成功会话里同样是 `0`）。详见 `sls-upstream/docs/droiddeck-方案说明.md`。
+> 附带现象：`LD_AUDIT` 注入后 Steam 的 `buildid` 会变成 `0`，与「大屏能否载入/是否闪烁」无因果关系。详见 `sls-upstream/docs/droiddeck-方案说明.md`。
 
 ---
 
@@ -82,16 +93,16 @@ npm run build   # 产出 dist/index.js
 ```bash
 # 在 DroidDeck 的终端里
 cd /root/.../sls-upstream/droiddeck
-./build.sh          # 同时构建两个
-./build.sh soft     # 只构建 libddcef-soft.so
-./build.sh sls      # 只构建 SLSsteam.so
+./build.sh          # 同时构建两个（shim + sls）
+./build.sh shim     # 只构建 libsls-shim.so（LD_AUDIT 入口）
+./build.sh sls      # 只构建 SLSsteam.so（由 shim 在 steam 主进程 dlopen）
 ```
 
 产物位置：
 
 | 文件 | build.sh 输出位置 |
 |---|---|
-| `libddcef-soft.so` | `sls-upstream/droiddeck/libddcef-soft.so` |
+| `libsls-shim.so` | `sls-upstream/droiddeck/libsls-shim.so` |
 | `SLSsteam.so` | `sls-upstream/bin/SLSsteam.so` |
 
 把这两个文件**手工复制**到 `slssteam-decky/bin/`，然后再打包。这一步目前没有自动化。
@@ -99,7 +110,7 @@ cd /root/.../sls-upstream/droiddeck
 `pack-decky.ps1` 会校验它们：
 
 - 必须存在（缺任何一个直接报错退出，不产出 zip）
-- 体积下限：`SLSsteam.so` ≥ 1 MB、`libddcef-soft.so` ≥ 1 KB
+- 体积下限：`SLSsteam.so` ≥ 1 MB、`libsls-shim.so` ≥ 1 KB
   （只挡空文件/占位文件/错文件，**不写死精确大小**，所以重编后大小变化不会误报）
 - 必须是 aarch64 ELF（魔数 `7f454c46` + `e_machine=183`），防止误放成 x86_64 或文本文件
 - 打包后回验 zip 内条目大小与源文件一致
@@ -113,28 +124,29 @@ cd /root/.../sls-upstream/droiddeck
 ```
 ┌─ 状态 ─────────────────────────────┐
 │ ✅ 运行中                          │
-│    SLS 注入与 CEF 软件合成均已生效  │
+│    SLS 注入已生效（CEF 走原生 GPU）  │
 └────────────────────────────────────┘
 ┌─ 操作 ─────────────────────────────┐
 │ [ 卸载（还原原版） ]   ← 已部署时   │
 │ [ 刷新状态 ]                        │
 └────────────────────────────────────┘
 ┌─ 诊断 ─────────────────────────────┐
-│ steam 前4字节：... ｜ steam.real：...│
-│ CEF 改写：...                       │
+│ 注入方式：shim 方案已生效：...       │
 │ env 行数：4 行 ｜ 防 repair：是      │
 │ （env 文件全文）                     │
 └────────────────────────────────────┘
 ```
+
+> 诊断区正常只有上面 3 行。只有检测到 `steam` 不是原版 ELF（旧 wrapper 残留）时，才会在最上面多出一行 `⚠ steam 不是原版 ELF`，点一次「安装」即自动恢复。
 
 ### 四种状态
 
 | 显示 | 含义 | 该做什么 |
 |---|---|---|
 | `❌ 未就绪：请先启动一次 Steam` | 还没装完 Steam | 先启动一次 Steam，等下载完 |
-| `⚪ 未安装` | 文件没部署 | 点「安装」 |
-| `🔄 已安装，重启 Steam 后生效` | 配置写好了，但本次会话还没加载 | 完全退出并重启 Steam 会话 |
-| `✅ 运行中` | SLS 注入 + CEF 软件合成都被日志证实 | 无需操作 |
+| `⚪ 未安装` | `SLSsteam.so` 或 `libsls-shim.so` 不在 | 点「安装」，然后重启 Steam 会话 |
+| `🔄 已安装，重启 Steam 后生效` | 配置写好了但本次会话还没加载；或 `LD_AUDIT` 未指向 `libsls-shim.so` | 完全退出并重启 Steam 会话；若仍停在这里，重新点一次「安装」 |
+| `✅ 运行中` | `.SLSsteam.log` 出现 `Loaded successfully`，且 `LD_AUDIT` 指向 `libsls-shim.so` | 无需操作 |
 
 ### 主按钮是动态的
 
@@ -161,27 +173,41 @@ cd /root/.../sls-upstream/droiddeck
 /root/Storage/Android/data/<包名>/files/droiddeck-env
 ```
 
-写入的 4 行（路径为宿主真实路径）：
+写入的 4 行（路径为宿主真实路径，2026-12-20 起）：
 
 ```
-LD_AUDIT=/data/data/<包名>/files/linuxfs/root/.local/share/SLSsteam/SLSsteam.so
+LD_AUDIT=/data/data/<包名>/files/linuxfs/root/libsls-shim.so
 SLSSTEAM_CONFIG_DIR=/data/data/<包名>/files/linuxfs/root/.config/SLSsteam
 SLSSTEAM_LOG=/data/data/<包名>/files/linuxfs/root/.SLSsteam.log
-LD_PRELOAD=/data/data/<包名>/files/linuxfs/root/libddcef-soft.so
+LD_PRELOAD=/data/data/<包名>/files/linuxfs/usr/lib/libddnatv-hook.so
 ```
-
+ 
 > **踩过的坑**：DroidDeck 读的是 `context.getExternalFilesDir(null)`，即 `/storage/emulated/0/Android/data/<包名>/files/`。这**不是** `/data/data/<包名>/files/`（那是 `getFilesDir()` 内部目录）。写错位置时 DroidDeck 完全不读，日志里连 `extra environment` 都不会出现。
-
-写入后会**回读校验**：4 个键缺任何一个都直接失败，不会留下半成品。
+ 
+#### 为什么 `LD_PRELOAD` 必须再带上 `libddnatv-hook.so`
+ 
+DroidDeck 的 native hook 在构造子进程环境时有一段守卫（0.8 的 `tools/nativeguest/hook/env.c:314`，0.7.11 同样是 `!has_preload` 判断）：
+ 
+```c
+const char *hook = (!has_preload && g_ddnatv_root[0] != '\0') ? ddnatv_hook_library(...) : NULL;
+```
+ 
+含义是：**只要用户环境里已经存在 `LD_PRELOAD`，DroidDeck 就不再自动把 `libddnatv-hook.so` 追加进去**。而 `droiddeck-env` 注入的 `LD_PRELOAD` 只会被合并进 `DDNATV_PRELOAD`（`libddsession.so` / `libfakeinput.so`）这一串，hook 本身会丢。hook 一丢，guest 的绝对路径翻译与 exec 拦截全部失效，Steam 会话直接启动失败（0.8 上表现为 `droiddeck-session` 退出码 141）。
+ 
+因此 `install.sh` 会检测 `$HOST_PREFIX/usr/lib/libddnatv-hook.so` 是否存在，存在才把它拼到 `LD_PRELOAD` 末尾；不存在则保持旧行为。该逻辑同时适用于 0.7.x 与 0.8.x（0.7.11 的 hook 路径同为 `usr/lib/libddnatv-hook.so`，会话初始环境原本也是「preload + hook」共存），不会破坏 0.7 版。
+ 
+写入后会**回读校验**：4 个键缺任何一个都直接失败；若 hook 文件存在，还会校验 `LD_PRELOAD` 确实包含 `libddnatv-hook.so`，不会留下半成品。
 
 脚本还会自动清理两个历史错误位置：`/data/data/<包名>/files/droiddeck-env` 和 `/data/data/<包名>/droiddeck-env`。
 
 ### 2. 两个注入库
 
 ```
-~/.local/share/SLSsteam/SLSsteam.so
-~/libddcef-soft.so
+~/libsls-shim.so                      # LD_AUDIT 入口（2026-12-20 起）
+~/.local/share/SLSsteam/SLSsteam.so   # 由 shim 在 steam 主进程 dlopen
 ```
+
+旧方案遗留的 `~/libddcef-soft.so` 可以删除（不再被任何 env 引用）。
 
 ### 3. 防 Steam 自我修复
 
@@ -217,7 +243,7 @@ slssteam-decky/
 ├─ pack-decky.ps1       # 打包脚本（Windows PowerShell）
 ├─ bin/
 │  ├─ SLSsteam.so       # 需手工放入，不进 Git
-│  └─ libddcef-soft.so  # 需手工放入，不进 Git
+│  └─ libsls-shim.so    # 需手工放入（LD_AUDIT 入口），不进 Git
 ├─ config.yaml          # 可选：完整 SLS 配置，不进 Git
 └─ README.md
 ```
@@ -232,28 +258,29 @@ slssteam-decky/
 
 | 字段 | 正常值 | 异常说明 |
 |---|---|---|
-| `steam 前4字节` | `7f454c46`（ELF） | `2321` = `#!`，说明是旧 wrapper 脚本 |
-| `CEF 改写` | `改写成功：...` | `日志不存在：LD_PRELOAD 未生效` |
+| `注入方式` | `shim 方案已生效：LD_AUDIT 指向 libsls-shim.so…` | `libsls-shim.so 已部署，但 … LD_AUDIT 未指向它` / `未使用 shim 方案` |
 | `env 行数` | `4 行` | 少于 4 行说明写入失败 |
 | `防 repair` | `是` | 为 `否` 说明标记没写成功 |
+| （仅异常时出现的 `⚠ steam 不是原版 ELF` 行） | 不出现 | 出现即旧 wrapper 残留，点「安装」自动恢复 |
 
 ### 常见问题
-
+ 
 | 现象 | 原因 | 处理 |
 |---|---|---|
 | 状态一直是 `⚪ 未安装` | 还没点「安装」 | 点「安装」，然后重启 Steam 会话 |
-| 状态停在 `🔄` | 本次会话没重新加载 | 完全退出 Steam 会话再进 |
+| 状态停在 `🔄` | 本次会话没重新加载，或 `LD_AUDIT` 未指向 `libsls-shim.so` | 完全退出 Steam 会话再进；若「注入方式」提示 `LD_AUDIT 未指向它`，重新点一次「安装」 |
 | 状态回到 `⚪` 且诊断显示"缺少" | 文件被删了 | 重新点「安装」 |
-| CEF 改写显示「日志不存在」 | `droiddeck-env` 位置不对或没被读到 | 检查诊断区的 env 路径是否在 `Android/data/<包名>/files/` 下 |
-| 大屏进不去 | CEF 走了 GPU 合成 | 确认 `CEF 改写` 是"改写成功"，不是"日志不存在" |
-| deck 模式按键失效 | `steam` 被换成了脚本 | 看诊断区 `steam 前4字节` 是否为 `7f454c46`；若不是，点一次「安装」会自动恢复 |
+| shim 状态提示 `LD_AUDIT 未指向它` | `droiddeck-env` 位置不对或没被读到 | 检查诊断区的 env 路径是否在 `Android/data/<包名>/files/` 下，并确认 `LD_AUDIT` 行指向 `libsls-shim.so` |
+| 大屏/菜单/屏保闪烁 | 还在用旧方案（`LD_AUDIT=SLSsteam.so` + `libddcef-soft.so` 软件 CEF） | 重新点一次「安装」，env 中 `LD_AUDIT` 必须是 `libsls-shim.so` |
+| deck 模式按键失效 | `steam` 被换成了脚本（旧 wrapper 残留） | 诊断区会出现 `⚠ steam 不是原版 ELF` 行；点一次「安装」会自动恢复 |
+| 启用后 Steam 会话立刻退出（0.8 会话退出码 141） | `LD_PRELOAD` 里缺少 `libddnatv-hook.so`，hook 丢失导致 guest 路径翻译失效 | 重新点一次「安装」（新版脚本会自动带上 hook），或确认诊断区 `LD_PRELOAD` 行末尾包含 `libddnatv-hook.so` |
 
 ### 设备上的日志
 
 | 文件 | 用途 |
 |---|---|
 | `~/.SLSsteam.log` | SLS 注入日志，出现 `Loaded successfully` 表示注入成功 |
-| `~/ddcef-soft.log` | CEF 参数改写日志，出现 `CEF -> software` 表示改写成功 |
+| `~/ddcef-soft.log` | 旧方案遗留（2026-12-20 起不再产生，可删除） |
 | `<插件目录>/install.log` | 每次点「安装」的完整输出，含 `ENV_FILE=` 和 `校验通过` |
 | `/data/data/<包名>/files/logs/<会话>/app.log` | DroidDeck 自己的会话日志 |
 

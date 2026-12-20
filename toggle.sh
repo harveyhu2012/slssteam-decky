@@ -1,8 +1,14 @@
 #!/bin/bash
-# SLSsteam 启用/禁用切换（LD_PRELOAD 型方案）
+# SLSsteam 启用/禁用切换（LD_AUDIT shim 方案，2026-12-20 起）
 #
 # 实现方式：对 droiddeck-env 里本项目的 4 行做「注释 ↔ 取消注释」切换。
-# 禁用后 Steam 以完全原始状态启动（无 SLS、无 CEF 改写），
+# 注意：4 行分别为
+#         LD_AUDIT          -> ~/libsls-shim.so（webhelper noop，其它进程 dlopen SLSsteam.so）
+#         SLSSTEAM_CONFIG_DIR / SLSSTEAM_LOG / LD_PRELOAD
+#       LD_PRELOAD 行通常只有 DroidDeck 自带的 libddnatv-hook.so
+#       （install.sh 会显式写入，防止 hook 被 env.c 丢弃），
+#       本脚本只按整行注释/取消注释，不会改动该行的值。
+# 禁用后 Steam 以完全原始状态启动（无 LD_AUDIT shim、无 SLS 注入、CEF 不受影响），
 # 便于对比问题是否由本方案引入。
 #
 # 用法：

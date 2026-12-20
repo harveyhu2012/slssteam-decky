@@ -210,27 +210,39 @@ def _read_env_keys() -> dict:
 
 
 def _collect_status() -> dict:
-    """状态采集。保持旧版字段不变，仅追加两侧注入的可见性。"""
+    """状态采集。保持旧版字段不变，仅追加 shim 方案的可见性。
+
+    2026-12-20 起（LD_AUDIT shim + 原生 GPU CEF 方案）：
+      - 真正要检查的两个库是 SLSsteam.so 与 libsls-shim.so
+        （soft_installed / soft_size 仅用于识别旧方案残留的 libddcef-soft.so）
+      - ddcef_state 是旧字段名，现承载 shim_state（前端仍按旧字段读取时不会报错）
+    """
     steam_bin = os.path.join(RT_DIR, "steam")
     steam_real = os.path.join(RT_DIR, "steam.real")
     soft_dst = os.path.join(HOME, "libddcef-soft.so")
+    shim_dst = os.path.join(HOME, "libsls-shim.so")
     ddcef_log = os.path.join(HOME, "ddcef-soft.log")
     log_text = _tail(LOG_PATH)
 
     # steam 是否仍是原版 ELF（本方案不包装它）
     steam_is_elf = os.path.isfile(steam_bin) and _is_elf(steam_bin)
 
-    # ddcef-soft 的日志内容（面板可见，替代终端排查）
-    ddcef_text = _tail(ddcef_log, 800)
-    ddcef_exists = os.path.isfile(ddcef_log)
-    if not ddcef_exists:
-        ddcef_state = "日志不存在：LD_PRELOAD 未生效"
-    elif "CEF -> software" in ddcef_text:
-        ddcef_state = "改写成功：" + ddcef_text.strip().splitlines()[0][:60]
-    elif "skip" in ddcef_text:
-        ddcef_state = "已加载但跳过：" + ddcef_text.strip().splitlines()[0][:60]
+    # 2026-12-20 起：LD_AUDIT 应指向 libsls-shim.so（webhelper noop，其它进程 dlopen SLSsteam.so）
+    env_keys = _read_env_keys()
+    shim_installed = os.path.isfile(shim_dst)
+    audit_is_shim = "libsls-shim.so" in env_keys.get("LD_AUDIT", "")
+    if shim_installed and audit_is_shim:
+        shim_state = "shim 方案已生效：LD_AUDIT 指向 libsls-shim.so（CEF 原生 GPU，大屏不闪）"
+    elif shim_installed:
+        shim_state = "libsls-shim.so 已部署，但 droiddeck-env 的 LD_AUDIT 未指向它"
+    elif audit_is_shim:
+        shim_state = "droiddeck-env 指向 libsls-shim.so，但文件不存在"
     else:
-        ddcef_state = "有日志但未识别：" + ddcef_text.strip()[:60]
+        shim_state = "未使用 shim 方案（未安装或仍为旧方案）"
+
+    # 旧字段 ddcef_state 的面板展示位置，改为展示 shim 状态（旧方案的 ddcef-soft 已不需要）
+    ddcef_text = _tail(ddcef_log, 800)
+    ddcef_state = shim_state
 
     return {
         "steam_installed": os.path.isfile(steam_bin),
@@ -240,8 +252,14 @@ def _collect_status() -> dict:
         "so_size": _read_size(SO_DST),
         "soft_installed": os.path.isfile(soft_dst),
         "soft_size": _read_size(soft_dst),
-        "injected": "Loaded successfully" in log_text,
-        "cef_rewritten": "CEF -> software" in ddcef_text,
+        "shim_installed": shim_installed,
+        "shim_size": _read_size(shim_dst),
+        "audit_is_shim": audit_is_shim,
+        "shim_state": shim_state,
+        # 已注入：SLSsteam.so 在位，且 .SLSsteam.log 里有 Loaded successfully
+        "injected": ("Loaded successfully" in log_text) and os.path.isfile(SO_DST),
+        # 旧字段名（旧前端用）：含义改为「shim 生效」= libsls-shim.so 已部署且 LD_AUDIT 指向它
+        "cef_rewritten": shim_installed and audit_is_shim,
         "repaired": _read_first_line(UNCONFIRMED) == "repaired",
         "channel": _read_first_line(CHANNEL),
         "steam_cfg": os.path.isfile(os.path.join(STEAM_ROOT, "steam.cfg")),

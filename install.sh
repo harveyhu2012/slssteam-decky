@@ -1,6 +1,8 @@
 #!/bin/bash
 # SLSsteam 部署脚本（由 Decky 插件后端以 root 在 proot guest 内调用）
-# 作用：确保 steam 是原版 ELF、部署两个注入库、写入 droiddeck-env 四行、
+# 作用：确保 steam 是原版 ELF、部署 libsls-shim.so 与 SLSsteam.so、写入 droiddeck-env 四行
+#      （LD_AUDIT 指向 libsls-shim.so；LD_PRELOAD 带上 DroidDeck 的 libddnatv-hook.so；
+#       2026-12-20 起不再需要 libddcef-soft.so，CEF 保持原生 GPU 参数）、
 #      放置 config.yaml 与防 repair 状态文件，并做基本校验。
 #
 # 所有输出同时写入 install.log，便于没有桌面时离线排查。
@@ -13,6 +15,8 @@ RT="$STEAM_ROOT/steamrtarm64"
 CFG="$HOME_DIR/.config/SLSsteam"
 SO_DST="$HOME_DIR/.local/share/SLSsteam/SLSsteam.so"
 SO_SRC="${SLSSTEAM_SO:-$HERE/bin/SLSsteam.so}"
+SHIM_DST="$HOME_DIR/libsls-shim.so"
+SHIM_SRC="${SLS_SHIM_SO:-$HERE/bin/libsls-shim.so}"
 OVERRIDE_FILE="$HOME_DIR/.config/slssteam-decky/host-prefix"
 INSTALL_LOG="$HERE/install.log"
 
@@ -141,15 +145,21 @@ cp "$SO_SRC" "$SO_DST"
 chmod 755 "$SO_DST"
 log "已部署：$SO_DST"
 
-# ---------- 5) 部署 libddcef-soft.so + 写入 droiddeck-env ----------
-SOFT_SRC="${DDCEF_SOFT_SO:-$HERE/bin/libddcef-soft.so}"
-[ -f "$SOFT_SRC" ] || fail "缺少 libddcef-soft.so：$SOFT_SRC（应放在插件的 bin/ 目录）"
+# ---------- 5) 部署 libsls-shim.so + 写入 droiddeck-env ----------
+# 2026-12-20 起：LD_AUDIT 指向 libsls-shim.so（webhelper noop，其它进程 dlopen SLSsteam.so），
+# 不再需要 libddcef-soft.so（CEF 走原生 GPU 参数，大屏/菜单/屏保不再闪烁）。
+[ -f "$SHIM_SRC" ] || fail "缺少 libsls-shim.so：$SHIM_SRC（应放在插件的 bin/ 目录）"
 
-SOFT_DST="$HOME_DIR/libddcef-soft.so"
-rm -f "$SOFT_DST"
-cp "$SOFT_SRC" "$SOFT_DST"
-chmod 755 "$SOFT_DST"
-log "已部署：$SOFT_DST"
+rm -f "$SHIM_DST"
+cp "$SHIM_SRC" "$SHIM_DST"
+chmod 755 "$SHIM_DST"
+log "已部署 libsls-shim.so：$SHIM_DST"
+
+# 清理旧方案（libddcef-soft.so 软件 CEF）遗留的文件：新方案不再需要它
+if [ -f "$HOME_DIR/libddcef-soft.so" ]; then
+  rm -f "$HOME_DIR/libddcef-soft.so" && log "已清理旧方案的 libddcef-soft.so"
+fi
+log "已部署：$SHIM_DST"
 
 # droiddeck-env 的真实位置。
 #
@@ -194,10 +204,24 @@ done
 
 # 需要写入的 4 行（均为宿主真实路径，DroidDeck 会映射后追加到预加载链）
 HOST_HOME="$HOST_PREFIX$HOME_DIR"
-L1="LD_AUDIT=$HOST_HOME/.local/share/SLSsteam/SLSsteam.so"
+# DroidDeck 的 libddnatv-hook.so 负责 guest 路径翻译与 exec 拦截。
+# 其 env.c 在检测到用户 LD_PRELOAD 后会跳过自动追加 hook（守卫 `!has_preload`），
+# 所以一旦 droiddeck-env 写了 LD_PRELOAD，hook 就会从预加载链里丢失，guest 无法启动。
+# 0.7.x 与 0.8.x 都存在同一段守卫，因此这里显式把 hook 一并写进 LD_PRELOAD；
+# 仅在文件确实存在时才追加，兼容没有 native hook 的环境。
+HOOK_SO="$HOST_PREFIX/usr/lib/libddnatv-hook.so"
+L1="LD_AUDIT=$HOST_HOME/libsls-shim.so"
 L2="SLSSTEAM_CONFIG_DIR=$HOST_HOME/.config/SLSsteam"
 L3="SLSSTEAM_LOG=$HOST_HOME/.SLSsteam.log"
-L4="LD_PRELOAD=$HOST_HOME/libddcef-soft.so"
+HOOK_ADDED=0
+L4=""
+if [ -f "$HOOK_SO" ]; then
+  L4="LD_PRELOAD=$HOOK_SO"
+  HOOK_ADDED=1
+  log "检测到 libddnatv-hook.so，将写入 LD_PRELOAD：$HOOK_SO"
+else
+  log "提示：未找到 $HOOK_SO（可能不是 native userland），不写 LD_PRELOAD 行"
+fi
 
 # 备份一次（仅首次，保留原始状态）
 if [ -f "$ENV_FILE" ] && [ ! -f "$ENV_FILE.orig" ]; then
@@ -216,7 +240,9 @@ fi
   printf '%s\n' "$L1"
   printf '%s\n' "$L2"
   printf '%s\n' "$L3"
-  printf '%s\n' "$L4"
+  if [ -n "$L4" ]; then
+    printf '%s\n' "$L4"
+  fi
 } >> "$ENV_FILE"
 chmod 660 "$ENV_FILE" 2>/dev/null || true
 log "已写入 droiddeck-env：$ENV_FILE"
@@ -225,13 +251,19 @@ log "  $L2"
 log "  $L3"
 log "  $L4"
 
-# 回读校验：4 个键缺任何一个都立刻失败，避免又一次"看似成功实则没写对"
+# 回读校验：必需键缺任何一个都立刻失败，避免又一次"看似成功实则没写对"
 missing=""
-for key in LD_AUDIT SLSSTEAM_CONFIG_DIR SLSSTEAM_LOG LD_PRELOAD; do
+REQ_KEYS="LD_AUDIT SLSSTEAM_CONFIG_DIR SLSSTEAM_LOG"
+if [ "$HOOK_ADDED" = "1" ]; then
+  REQ_KEYS="$REQ_KEYS LD_PRELOAD"
+fi
+for key in $REQ_KEYS; do
   grep -q "^$key=" "$ENV_FILE" 2>/dev/null || missing="$missing $key"
 done
-[ -z "$missing" ] || fail "droiddeck-env 写入不完整，缺少：$missing（文件：$ENV_FILE）"
-log "校验通过：4 个键均已在 $ENV_FILE"
+if [ -n "$missing" ]; then
+  fail "droiddeck-env 写入不完整，缺少：$missing（文件：$ENV_FILE）"
+fi
+log "校验通过：$REQ_KEYS 均已在 $ENV_FILE"
 
 # ---------- 6) steam.cfg（阻止 bootstrapper 更新） ----------
 cat > "$STEAM_ROOT/steam.cfg" <<'EOF'
@@ -324,7 +356,7 @@ else
 fi
 
 # 9.2 两个 .so 必须存在且是 ELF
-for pair in "$SO_DST:SLSsteam.so" "$SOFT_DST:libddcef-soft.so"; do
+for pair in "$SO_DST:SLSsteam.so" "$SHIM_DST:libsls-shim.so"; do
   p="${pair%%:*}"
   n="${pair##*:}"
   if [ -f "$p" ] && [ "$(head -c4 "$p" | od -An -tx1 | tr -d ' \n')" = "7f454c46" ]; then
@@ -351,9 +383,13 @@ else
   verify_ok=1
 fi
 
-# 9.3 droiddeck-env 必须含 4 个键且无重复
+# 9.3 droiddeck-env 必须含必需键且无重复
 if [ -f "$ENV_FILE" ]; then
-  for k in LD_AUDIT SLSSTEAM_CONFIG_DIR SLSSTEAM_LOG LD_PRELOAD; do
+  VERIFY_KEYS="LD_AUDIT SLSSTEAM_CONFIG_DIR SLSSTEAM_LOG"
+  if [ "$HOOK_ADDED" = "1" ]; then
+    VERIFY_KEYS="$VERIFY_KEYS LD_PRELOAD"
+  fi
+  for k in $VERIFY_KEYS; do
     c="$(grep -c "^$k=" "$ENV_FILE" 2>/dev/null || printf '0')"
     if [ "$c" = "1" ]; then
       log "[OK] droiddeck-env 含 $k（1 行）"
@@ -362,6 +398,14 @@ if [ -f "$ENV_FILE" ]; then
       verify_ok=1
     fi
   done
+  if [ "$HOOK_ADDED" = "1" ]; then
+    if grep -q '^LD_PRELOAD=.*libddnatv-hook\.so' "$ENV_FILE" 2>/dev/null; then
+      log "[OK] LD_PRELOAD 已包含 libddnatv-hook.so"
+    else
+      log "[FAIL] LD_PRELOAD 未包含 libddnatv-hook.so（DroidDeck 的 env.c 会丢弃自动追加的 hook）"
+      verify_ok=1
+    fi
+  fi
   log "---- droiddeck-env 全文 ----"
   sed 's/^/     /' "$ENV_FILE"
 else
@@ -385,5 +429,5 @@ log ""
 log "完成。请完全退出并重新启动 Steam 会话。"
 log "启动后可用以下命令验收："
 log "  ./droiddeck/verify.sh                      # 若已克隆源码仓库"
-log "  grep 'CEF -> software' $HOME_DIR/ddcef-soft.log   # argv 改写是否生效"
+log "  ls -l $HOME_DIR/libsls-shim.so $SO_DST     # shim 与 SLSsteam 是否部署"
 log "  grep 'Loaded successfully' $HOME_DIR/.SLSsteam.log # SLS 是否注入成功"

@@ -18,6 +18,10 @@ type Status = {
   so_size: number;
   soft_installed: boolean;
   soft_size: number;
+  shim_installed: boolean;
+  shim_size: number;
+  audit_is_shim: boolean;
+  shim_state: string;
   injected: boolean;
   cef_rewritten: boolean;
   repaired: boolean;
@@ -74,10 +78,10 @@ function Content() {
   };
 
   const steamReady = status?.steam_installed ?? false;
-  // 已部署：两个注入库都在（配置文件是否含 4 行由安装脚本保证）
-  const deployed = (status?.so_installed ?? false) && (status?.soft_installed ?? false);
-  // 已生效：本次会话中 SLS 注入与 CEF 软件合成都被日志证实
-  const active = (status?.injected ?? false) && (status?.cef_rewritten ?? false);
+  // 已部署：SLSsteam.so 与 libsls-shim.so 都在（4 行 env 由安装脚本保证）
+  const deployed = (status?.so_installed ?? false) && (status?.shim_installed ?? false);
+  // 已生效：.SLSsteam.log 里有 Loaded successfully，且 LD_AUDIT 指向 libsls-shim.so
+  const active = (status?.injected ?? false) && (status?.audit_is_shim ?? false);
 
   // 一行总状态：未就绪 / 未安装 / 已安装待重启 / 运行中
   let mark = "❌";
@@ -91,11 +95,13 @@ function Content() {
     } else if (active) {
       mark = "✅";
       summary = "运行中";
-      detail = "SLS 注入与 CEF 软件合成均已生效";
+      detail = "SLS 注入已生效（CEF 走原生 GPU，webhelper 不加载 SLSsteam）";
     } else {
       mark = "🔄";
       summary = "已安装，重启 Steam 后生效";
-      detail = "配置已写入，需要完全退出并重新启动 Steam 会话";
+      detail = (status?.audit_is_shim ?? false)
+        ? "配置已写入，需要完全退出并重新启动 Steam 会话"
+        : "libsls-shim.so 已部署，但 droiddeck-env 的 LD_AUDIT 未指向它，请重新点一次「安装」";
     }
   }
 
@@ -140,14 +146,16 @@ function Content() {
       </PanelSection>
 
       <PanelSection title="诊断">
+        {steamReady && !(status?.steam_is_elf ?? false) ? (
+          <PanelSectionRow>
+            <Field description="旧版 wrapper 残留；点一次「安装」会自动把 steam 复原为原版 ELF">
+              {`⚠ steam 不是原版 ELF：前4字节 ${status?.steam_head4 || "(无)"}`}
+            </Field>
+          </PanelSectionRow>
+        ) : null}
         <PanelSectionRow>
-          <Field description="7f454c46=ELF（正常） / 2321=#! 脚本（旧 wrapper）">
-            {`steam 前4字节：${status?.steam_head4 || "(无)"} ｜ steam.real：${status?.real_head4 || "(无)"}`}
-          </Field>
-        </PanelSectionRow>
-        <PanelSectionRow>
-          <Field description={status?.ddcef_log_path || undefined}>
-            {`CEF 改写：${status?.ddcef_state || "(未读取)"}`}
+          <Field description="LD_AUDIT 应指向 ~/libsls-shim.so（webhelper noop，其它进程 dlopen SLSsteam.so）">
+            {`注入方式：${status?.shim_state || "(未读取)"}`}
           </Field>
         </PanelSectionRow>
         <PanelSectionRow>

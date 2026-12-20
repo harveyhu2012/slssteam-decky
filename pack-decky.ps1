@@ -6,7 +6,7 @@
 
   前置要求：两个注入库必须先手工放到 .\bin\
     SLSsteam.so       由 sls-upstream\droiddeck\build.sh 在设备内构建（Android aarch64）
-    libddcef-soft.so  同上，build.sh 的 soft 目标
+    libsls-shim.so    同上，build.sh 的 shim 目标
   Windows 无法编译这两个文件，只能从设备构建后拷回。
 
   校验策略（任一不通过即中止，不产出 zip）：
@@ -37,10 +37,10 @@ $items = @('main.py', 'install.sh', 'uninstall.sh', 'toggle.sh',
 
 # 注入库下限：只用于识别明显的坏文件，实际大小随构建变化
 #   SLSsteam.so      现约 26 MB，下限 1 MB
-#   libddcef-soft.so 现约 70 KB，下限 1 KB
+#   libsls-shim.so   现约 70 KB，下限 1 KB
 $libs = @(
     [pscustomobject]@{ Name = 'SLSsteam.so';      MinSize = 1MB }
-    [pscustomobject]@{ Name = 'libddcef-soft.so'; MinSize = 1KB }
+    [pscustomobject]@{ Name = 'libsls-shim.so';   MinSize = 1KB }
 )
 
 function Read-HeadBytes {

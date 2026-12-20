@@ -1,10 +1,10 @@
 #!/bin/bash
-# SLSsteam 回滚脚本（LD_PRELOAD 型方案）
+# SLSsteam 回滚脚本（LD_AUDIT shim 方案，2026-12-20 起）
 #
 # 本方案不包装 steam，因此卸载时：
 #   - 不动 steamrtarm64/steam（它一直是原版 ELF）
 #   - 从 droiddeck-env 里摘掉本项目的 4 行
-#   - 删除两个注入库与相关状态文件
+#   - 删除 libsls-shim.so / SLSsteam.so（以及旧方案的 libddcef-soft.so）与相关状态文件
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -92,10 +92,11 @@ fi
 
 # ---------- 3) 删除注入库与日志 ----------
 rm -f "$HOME_DIR/.local/share/SLSsteam/SLSsteam.so"
+rm -f "$HOME_DIR/libsls-shim.so"
 rm -f "$HOME_DIR/libddcef-soft.so"
 rm -f "$HOME_DIR/.SLSsteam.log"
 rm -f "$HOME_DIR/ddcef-soft.log"
-log "已删除 SLSsteam.so、libddcef-soft.so 与两份日志"
+log "已删除 SLSsteam.so、libsls-shim.so（及旧 libddcef-soft.so）与两份日志"
 
 # ---------- 4) steam 不需要还原，仅做状态检查 ----------
 if [ -f "$RT/steam" ]; then
