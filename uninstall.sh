@@ -3,7 +3,7 @@
 #
 # 本方案不包装 steam，因此卸载时：
 #   - 不动 steamrtarm64/steam（它一直是原版 ELF）
-#   - 从 droiddeck-env 里摘掉本项目的 4 行
+#   - 从 droiddeck-env 里摘掉本项目的 4 行，并移除本插件加入的 optional_static_tls（保留其它 GLIBC_TUNABLES 项）
 #   - 删除 libsls-shim.so / SLSsteam.so（以及旧方案的 libddcef-soft.so）与相关状态文件
 set -euo pipefail
 
@@ -79,7 +79,36 @@ if [ -n "$HOST_PREFIX" ]; then
   fi
   if [ -n "$ENV_FILE" ] && [ -f "$ENV_FILE" ]; then
     tmp="$(mktemp)"
-    grep -v -E '^(LD_AUDIT|SLSSTEAM_CONFIG_DIR|SLSSTEAM_LOG|LD_PRELOAD)=' "$ENV_FILE" > "$tmp" || true
+    while IFS= read -r line || [ -n "$line" ]; do
+      case "$line" in
+        LD_AUDIT=*|SLSSTEAM_CONFIG_DIR=*|SLSSTEAM_LOG=*|LD_PRELOAD=*)
+          continue
+          ;;
+        GLIBC_TUNABLES=*)
+          val="${line#GLIBC_TUNABLES=}"
+          out=""
+          parts=()
+          if [ -n "$val" ]; then
+            IFS=':' read -r -a parts <<< "$val"
+          fi
+          if [ "${#parts[@]}" -gt 0 ]; then
+            for tok in "${parts[@]}"; do
+              [ -n "$tok" ] || continue
+              case "$tok" in
+                glibc.rtld.optional_static_tls=*) continue ;;
+              esac
+              if [ -n "$out" ]; then out="${out}:${tok}"; else out="${tok}"; fi
+            done
+          fi
+          if [ -n "$out" ]; then
+            printf 'GLIBC_TUNABLES=%s\n' "$out" >> "$tmp"
+          fi
+          ;;
+        *)
+          printf '%s\n' "$line" >> "$tmp"
+          ;;
+      esac
+    done < "$ENV_FILE"
     cat "$tmp" > "$ENV_FILE"
     rm -f "$tmp"
     log "已从 droiddeck-env 摘除注入项：$ENV_FILE"
@@ -94,7 +123,7 @@ if [ -n "$HOST_PREFIX" ]; then
   fi
 else
   log "警告：无法定位宿主 linuxfs，跳过 droiddeck-env 清理"
-  log "       请手动删除 droiddeck-env 中以 LD_AUDIT / SLSSTEAM_ / LD_PRELOAD 开头的行"
+  log "       请手动删除 droiddeck-env 中以 LD_AUDIT / SLSSTEAM_ / LD_PRELOAD 开头的行，以及 GLIBC_TUNABLES 里的 glibc.rtld.optional_static_tls 项"
 fi
 
 # ---------- 3) 删除注入库与日志 ----------

@@ -1,6 +1,7 @@
 #!/bin/bash
 # SLSsteam 部署脚本（由 Decky 插件后端以 root 在 proot guest 内调用）
-# 作用：确保 steam 是原版 ELF、部署 libsls-shim.so 与 SLSsteam.so、写入 droiddeck-env 四行
+# 作用：确保 steam 是原版 ELF、部署 libsls-shim.so 与 SLSsteam.so、写入 droiddeck-env 注入变量
+#       （LD_AUDIT / SLSSTEAM_* / LD_PRELOAD / GLIBC_TUNABLES 静态 TLS 兜底）
 #      （LD_AUDIT 指向 libsls-shim.so；LD_PRELOAD 带上 DroidDeck 的 libddnatv-hook.so；
 #       2026-12-20 起不再需要 libddcef-soft.so，CEF 保持原生 GPU 参数）、
 #      放置 config.yaml 与防 repair 状态文件，并做基本校验。
@@ -230,16 +231,72 @@ else
   log "提示：未找到 $HOOK_SO（可能不是 native userland），不写 LD_PRELOAD 行"
 fi
 
+# 0.9.0 起 DroidDeck 的 libfakeinput.so 使用更大的 initial-exec TLS；配合 LD_AUDIT 时
+# steamwebhelper 会出现 "cannot allocate memory in static TLS block"。
+# 通过 GLIBC_TUNABLES 调大可选静态 TLS 余量兜底，同时保留用户已有的其它 tunable。
+TLS_TUNABLE_KEY="glibc.rtld.optional_static_tls"
+TLS_TUNABLE_VALUE="4096"
+TLS_TUNABLE_ENTRY="${TLS_TUNABLE_KEY}=${TLS_TUNABLE_VALUE}"
+
+build_tls_tunables() {
+  local raw="$1" out="" tok
+  local -a parts=()
+  if [ -n "$raw" ]; then
+    IFS=':' read -r -a parts <<< "$raw"
+  fi
+  if [ "${#parts[@]}" -gt 0 ]; then
+    for tok in "${parts[@]}"; do
+      [ -n "$tok" ] || continue
+      case "$tok" in
+        "${TLS_TUNABLE_KEY}="*) continue ;;
+      esac
+      case ":${out}:" in
+        *":${tok}:"*) continue ;;
+      esac
+      if [ -n "$out" ]; then
+        out="${out}:${tok}"
+      else
+        out="${tok}"
+      fi
+    done
+  fi
+  if [ -n "$out" ]; then
+    printf '%s:%s' "$out" "$TLS_TUNABLE_ENTRY"
+  else
+    printf '%s' "$TLS_TUNABLE_ENTRY"
+  fi
+}
+
+collect_tls_tunables() {
+  local path="$1" raw="" line val
+  if [ -f "$path" ]; then
+    while IFS= read -r line || [ -n "$line" ]; do
+      case "$line" in
+        GLIBC_TUNABLES=*)
+          val="${line#GLIBC_TUNABLES=}"
+          [ -n "$val" ] || continue
+          if [ -n "$raw" ]; then raw="${raw}:${val}"; else raw="${val}"; fi
+          ;;
+      esac
+    done < "$path"
+  fi
+  printf '%s' "$raw"
+}
+
+EXISTING_TUNABLES="$(collect_tls_tunables "$ENV_FILE")"
+TUNABLES_MERGED="$(build_tls_tunables "$EXISTING_TUNABLES")"
+L5="GLIBC_TUNABLES=$TUNABLES_MERGED"
+
 # 备份一次（仅首次，保留原始状态）
 if [ -f "$ENV_FILE" ] && [ ! -f "$ENV_FILE.orig" ]; then
   cp -a "$ENV_FILE" "$ENV_FILE.orig" 2>/dev/null || true
   log "已备份原始 droiddeck-env -> $ENV_FILE.orig"
 fi
 
-# 幂等写入：先删掉本项目会写的 4 个键，再统一追加，避免重复行
+# 幂等写入：先删掉本项目会写的键，再统一追加，避免重复行
 if [ -f "$ENV_FILE" ]; then
   tmp="$(mktemp)"
-  grep -v -E '^(LD_AUDIT|SLSSTEAM_CONFIG_DIR|SLSSTEAM_LOG|LD_PRELOAD)=' "$ENV_FILE" > "$tmp" || true
+  grep -v -E '^(LD_AUDIT|SLSSTEAM_CONFIG_DIR|SLSSTEAM_LOG|LD_PRELOAD|GLIBC_TUNABLES)=' "$ENV_FILE" > "$tmp" || true
   cat "$tmp" > "$ENV_FILE"
   rm -f "$tmp"
 fi
@@ -250,6 +307,7 @@ fi
   if [ -n "$L4" ]; then
     printf '%s\n' "$L4"
   fi
+  printf '%s\n' "$L5"
 } >> "$ENV_FILE"
 chmod 660 "$ENV_FILE" 2>/dev/null || true
 log "已写入 droiddeck-env：$ENV_FILE"
@@ -257,10 +315,11 @@ log "  $L1"
 log "  $L2"
 log "  $L3"
 log "  $L4"
+log "  $L5"
 
 # 回读校验：必需键缺任何一个都立刻失败，避免又一次"看似成功实则没写对"
 missing=""
-REQ_KEYS="LD_AUDIT SLSSTEAM_CONFIG_DIR SLSSTEAM_LOG"
+REQ_KEYS="LD_AUDIT SLSSTEAM_CONFIG_DIR SLSSTEAM_LOG GLIBC_TUNABLES"
 if [ "$HOOK_ADDED" = "1" ]; then
   REQ_KEYS="$REQ_KEYS LD_PRELOAD"
 fi
@@ -392,7 +451,7 @@ fi
 
 # 9.3 droiddeck-env 必须含必需键且无重复
 if [ -f "$ENV_FILE" ]; then
-  VERIFY_KEYS="LD_AUDIT SLSSTEAM_CONFIG_DIR SLSSTEAM_LOG"
+  VERIFY_KEYS="LD_AUDIT SLSSTEAM_CONFIG_DIR SLSSTEAM_LOG GLIBC_TUNABLES"
   if [ "$HOOK_ADDED" = "1" ]; then
     VERIFY_KEYS="$VERIFY_KEYS LD_PRELOAD"
   fi
@@ -412,6 +471,12 @@ if [ -f "$ENV_FILE" ]; then
       log "[FAIL] LD_PRELOAD 未包含 libddnatv-hook.so（DroidDeck 的 env.c 会丢弃自动追加的 hook）"
       verify_ok=1
     fi
+  fi
+  if grep -q '^GLIBC_TUNABLES=.*glibc\.rtld\.optional_static_tls=4096' "$ENV_FILE" 2>/dev/null; then
+    log "[OK] GLIBC_TUNABLES 已包含 optional_static_tls=4096（DroidDeck 0.9 + LD_AUDIT TLS 兜底）"
+  else
+    log "[FAIL] GLIBC_TUNABLES 未包含 optional_static_tls=4096"
+    verify_ok=1
   fi
   log "---- droiddeck-env 全文 ----"
   sed 's/^/     /' "$ENV_FILE"

@@ -13,7 +13,7 @@
 它本身**不实现**任何注入逻辑，只做三件事：
 
 1. 把预编译好的注入库放到设备上正确位置（`libsls-shim.so`、`SLSsteam.so`）
-2. 往 DroidDeck 的配置文件 `droiddeck-env` 里写入 4 个环境变量（`LD_AUDIT` 指向 `libsls-shim.so`；`LD_PRELOAD` 带上 DroidDeck 自己的 `libddnatv-hook.so`，原因见下文）
+2. 往 DroidDeck 的配置文件 `droiddeck-env` 里写入 5 个环境变量（`LD_AUDIT` 指向 `libsls-shim.so`；`LD_PRELOAD` 带上 DroidDeck 自己的 `libddnatv-hook.so`，原因见下文；`GLIBC_TUNABLES` 调大静态 TLS 余量，兼容 DroidDeck 0.9）
 3. 装好防 Steam 自我修复的状态标记
 
 > **2026-12-20 起：方案从「SLSsteam.so 直接作 LD_AUDIT + libddcef-soft 软件 CEF」升级为「LD_AUDIT shim + 原生 GPU CEF」。**
@@ -51,7 +51,7 @@ webhelper 里没有任何 SLSsteam 代码，CEF 保持原生 GPU 参数，大屏
 早期方案把 `steam` 改名成 `steam.real` 并用 bash 脚本冒充 `steam`，但 DroidDeck 的手柄输入层是**严格按进程名 `strcmp(name, "steam")`** 匹配的，进程名一变，deck 模式的按键全部失效。
 现在 `steam` 始终是原版 ELF，进程名不变。
 
-> 附带现象：`LD_AUDIT` 注入后 Steam 的 `buildid` 会变成 `0`，与「大屏能否载入/是否闪烁」无因果关系。详见 `sls-upstream/docs/droiddeck-方案说明.md`。
+> 附带现象：`LD_AUDIT` 注入后 Steam 的 `buildid` 会变成 `0`，与「大屏能否载入/是否闪烁」无因果关系。详见 `sls-upstream/droiddeck/README.md`。
 
 ---
 
@@ -125,7 +125,7 @@ cd /root/.../sls-upstream/droiddeck
 ┌─ 状态 ─────────────────────────────┐
 │ ✅ 运行中                          │
 │    SLS 注入已生效（CEF 走原生 GPU）  │
-│ SLSsteam v1.0.5 ｜ build 2026...   │
+│ SLSsteam v1.0.9 ｜ build 2026...   │
 └────────────────────────────────────┘
 ┌─ 操作 ─────────────────────────────┐
 │ [ 卸载（还原原版） ]   ← 已部署时   │
@@ -133,7 +133,7 @@ cd /root/.../sls-upstream/droiddeck
 └────────────────────────────────────┘
 ┌─ 诊断 ─────────────────────────────┐
 │ 注入方式：shim 方案已生效：...       │
-│ env 行数：4 行 ｜ 防 repair：是      │
+│ env 行数：5 行 ｜ 防 repair：是      │
 │ （env 文件全文）                     │
 └────────────────────────────────────┘
 ```
@@ -154,7 +154,7 @@ cd /root/.../sls-upstream/droiddeck
 - 未部署时显示 **「安装」**
 - 已部署后变成 **「卸载（还原原版）」**
 
-卸载只删除两个 `.so` 和 `droiddeck-env` 里的 4 行，**不动游戏文件，也不删 `config.yaml`**，误点也能一键装回。
+卸载只删除两个 `.so` 和 `droiddeck-env` 里的 4 行注入项；`GLIBC_TUNABLES` 只移除本插件加入的 `glibc.rtld.optional_static_tls` 项（用户其它 tunable 保留），**不动游戏文件，也不删 `config.yaml`**，误点也能一键装回。
 
 ---
 
@@ -174,14 +174,19 @@ cd /root/.../sls-upstream/droiddeck
 /root/Storage/Android/data/<包名>/files/droiddeck-env
 ```
 
-写入的 4 行（路径为宿主真实路径，2026-12-20 起）：
+写入的 5 行（无 hook 时 4 行；路径为宿主真实路径，2026-12-20 起）：
 
 ```
 LD_AUDIT=/data/data/<包名>/files/linuxfs/root/libsls-shim.so
 SLSSTEAM_CONFIG_DIR=/data/data/<包名>/files/linuxfs/root/.config/SLSsteam
 SLSSTEAM_LOG=/data/data/<包名>/files/linuxfs/root/.SLSsteam.log
 LD_PRELOAD=/data/data/<包名>/files/linuxfs/usr/lib/libddnatv-hook.so
+GLIBC_TUNABLES=glibc.rtld.optional_static_tls=4096
 ```
+
+> **DroidDeck 0.9 的 TLS 兼容兜底**：0.9.0 的 `libfakeinput.so`（通过 `/etc/ld.so.preload` 预加载）静态 TLS 占用从 0.8 的 40 字节增大到 248 字节；配合本插件的 `LD_AUDIT` 注入时，`steamwebhelper` 会出现 `libfakeinput.so: cannot allocate memory in static TLS block` 并反复重启，Steam 卡在启动画面。`GLIBC_TUNABLES=glibc.rtld.optional_static_tls=4096` 把 glibc 预留的可选静态 TLS 余量调大即可解决。
+>
+> 该设置只多预留几 KB/线程（默认约 1.6 KB → 4 KB），对 0.8 及更早版本无副作用（旧版 glibc 会忽略不认识的 tunable）；如果用户已有其它 `GLIBC_TUNABLES` 项，`install.sh` / `toggle.sh` 会合并保留而不是覆盖；`uninstall.sh` 只移除本插件写入的 `glibc.rtld.optional_static_tls` 项。
 
 > **踩过的坑**：DroidDeck 读的是 `context.getExternalFilesDir(null)`，即 `/storage/emulated/0/Android/data/<包名>/files/`。这**不是** `/data/data/<包名>/files/`（那是 `getFilesDir()` 内部目录）。写错位置时 DroidDeck 完全不读，日志里连 `extra environment` 都不会出现。
 
@@ -197,7 +202,7 @@ const char *hook = (!has_preload && g_ddnatv_root[0] != '\0') ? ddnatv_hook_libr
 
 因此 `install.sh` 会检测 `$HOST_PREFIX/usr/lib/libddnatv-hook.so` 是否存在，存在才把它拼到 `LD_PRELOAD` 末尾；不存在则保持旧行为。该逻辑同时适用于 0.7.x 与 0.8.x（0.7.11 的 hook 路径同为 `usr/lib/libddnatv-hook.so`，会话初始环境原本也是「preload + hook」共存），不会破坏 0.7 版。
 
-写入后会**回读校验**：4 个键缺任何一个都直接失败；若 hook 文件存在，还会校验 `LD_PRELOAD` 确实包含 `libddnatv-hook.so`，不会留下半成品。
+写入后会**回读校验**：5 个键缺任何一个都直接失败；若 hook 文件存在，还会校验 `LD_PRELOAD` 确实包含 `libddnatv-hook.so`，并校验 `GLIBC_TUNABLES` 包含 `glibc.rtld.optional_static_tls=4096`，不会留下半成品。
 
 脚本还会自动清理两个历史错误位置：`/data/data/<包名>/files/droiddeck-env` 和 `/data/data/<包名>/droiddeck-env`。
 
@@ -260,7 +265,7 @@ slssteam-decky/
 | 字段 | 正常值 | 异常说明 |
 |---|---|---|
 | `注入方式` | `shim 方案已生效：LD_AUDIT 指向 libsls-shim.so…` | `libsls-shim.so 已部署，但 … LD_AUDIT 未指向它` / `未使用 shim 方案` |
-| `env 行数` | `4 行` | 少于 4 行说明写入失败 |
+| `env 行数` | `5 行`（无 hook 时 `4 行`） | 少于 4 行说明写入失败；缺 `GLIBC_TUNABLES` 时会有 TLS 兼容问题 |
 | `防 repair` | `是` | 为 `否` 说明标记没写成功 |
 | （仅异常时出现的 `⚠ steam 不是原版 ELF` 行） | 不出现 | 出现即旧 wrapper 残留，点「安装」自动恢复 |
 
@@ -303,7 +308,7 @@ grep -i 'extra environment' /data/data/<包名>/files/logs/<最近会话>/app.lo
 | 命令行 | `bash ~/homebrew/plugins/slssteam-decky/uninstall.sh` |
 | 彻底清除 | 卸载后删掉 `~/.config/SLSsteam/`（配置）与插件目录 |
 
-`uninstall.sh` 会：摘掉 `droiddeck-env` 里的 4 行、删除两个 `.so`、删除两份日志、清理 `steam.cfg` / `repaired` / `steam-channel` / 触发文件，**保留** `~/.config/SLSsteam/config.yaml`。
+`uninstall.sh` 会：摘掉 `droiddeck-env` 里的 4 行注入项并移除本插件加入的 `glibc.rtld.optional_static_tls`（保留其它 `GLIBC_TUNABLES` 项）、删除两个 `.so`、删除两份日志、清理 `steam.cfg` / `repaired` / `steam-channel` / 触发文件，**保留** `~/.config/SLSsteam/config.yaml`。
 
 卸载后需要完全退出并重启 Steam 会话才生效。
 

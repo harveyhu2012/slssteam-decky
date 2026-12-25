@@ -11,9 +11,9 @@ import {
 import { useEffect, useState } from "react";
 
 // pack-decky.ps1 打包时替换此标记（buildid，zip 文件名 == 面板显示）
-const BUILD_ID = "20261221-001354-2848";
+const BUILD_ID = "20261225-100605-860";
 // 插件版本号：pack-decky.ps1 每次打包自动 patch +1 并替换此常量
-const VERSION = "1.0.8";
+const VERSION = "1.0.9";
 
 type Status = {
   steam_installed: boolean;

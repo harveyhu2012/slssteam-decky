@@ -218,6 +218,67 @@ def _steam_head4(path: str) -> str:
         return ""
 
 
+TLS_TUNABLE_KEY = "glibc.rtld.optional_static_tls"
+TLS_TUNABLE_VALUE = "4096"
+
+
+def _merge_tls_tunable(raw: str) -> str:
+    """合并 GLIBC_TUNABLES：保留用户其它项、去重，并写入 / 覆盖本插件的静态 TLS 项。"""
+    out = []
+    for token in str(raw or "").split(":"):
+        token = token.strip()
+        if not token:
+            continue
+        if token.startswith(TLS_TUNABLE_KEY + "="):
+            continue
+        if token in out:
+            continue
+        out.append(token)
+    out.append(TLS_TUNABLE_KEY + "=" + TLS_TUNABLE_VALUE)
+    return ":".join(out)
+
+
+def _ensure_tls_tunable(path: str = "") -> bool:
+    """已启用本插件时，升级插件后自动给 droiddeck-env 补上 TLS tunable（合并已有项）。"""
+    env_path = path or _env_file_path()
+    if not env_path or not os.path.isfile(env_path):
+        return False
+    try:
+        with open(env_path, "r", encoding="utf-8", errors="ignore") as handle:
+            lines = handle.read().splitlines()
+        active_audit = any(
+            line.strip().startswith("LD_AUDIT=") and "libsls-shim.so" in line
+            for line in lines
+        )
+        if not active_audit:
+            return False
+        existing = [
+            line.split("=", 1)[1].strip()
+            for line in lines
+            if line.strip().startswith("GLIBC_TUNABLES=")
+        ]
+        current = ":".join(existing)
+        merged = _merge_tls_tunable(current)
+        if len(existing) == 1 and existing[0] == merged:
+            return False
+        new_lines = [
+            line for line in lines
+            if not line.strip().startswith("GLIBC_TUNABLES=")
+        ]
+        new_lines.append("GLIBC_TUNABLES=" + merged)
+        tmp = env_path + ".sls-tunable.tmp"
+        with open(tmp, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write("\n".join(new_lines) + "\n")
+        try:
+            os.chmod(tmp, 0o660)
+        except OSError:
+            pass
+        os.replace(tmp, env_path)
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _env_lines() -> list:
     """读取 droiddeck-env 的原始行（用于在面板上直接查看）。"""
     try:
@@ -341,6 +402,13 @@ class Plugin:
 
     async def _main(self):
         decky.logger.info("SLSsteam 插件已加载，目录：%s", HERE)
+        try:
+            if await asyncio.to_thread(_ensure_tls_tunable):
+                decky.logger.info(
+                    "已为 droiddeck-env 补上 %s=%s（DroidDeck 0.9 TLS 兜底），重启 Steam 会话后生效",
+                    TLS_TUNABLE_KEY, TLS_TUNABLE_VALUE)
+        except Exception:  # noqa: BLE001
+            decky.logger.exception("check TLS tunable failed")
 
     async def _unload(self):
         decky.logger.info("SLSsteam 插件已卸载")

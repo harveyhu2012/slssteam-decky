@@ -11,9 +11,13 @@
 # 禁用后 Steam 以完全原始状态启动（无 LD_AUDIT shim、无 SLS 注入、CEF 不受影响），
 # 便于对比问题是否由本方案引入。
 #
+# 启用时还会确保 droiddeck-env 含 GLIBC_TUNABLES=glibc.rtld.optional_static_tls=4096
+# （DroidDeck 0.9 的 libfakeinput.so 静态 TLS 变大，配合 LD_AUDIT 时需要更大余量）；
+# 禁用时不改动这行（它本身无害），卸载脚本才会移除本插件加入的该项。
+#
 # 用法：
 #   toggle.sh disable   注释掉 4 行
-#   toggle.sh enable    取消注释
+#   toggle.sh enable    取消注释并确保 TLS tunable 存在
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -113,6 +117,79 @@ done < "$ENV_FILE"
 cat "$tmp" > "$ENV_FILE"
 rm -f "$tmp"
 
+
+# 0.9.0 起 DroidDeck 的 libfakeinput.so 使用更大的 initial-exec TLS；配合 LD_AUDIT 时
+# steamwebhelper 会出现 "cannot allocate memory in static TLS block"。
+# 通过 GLIBC_TUNABLES 调大可选静态 TLS 余量兜底，同时保留用户已有的其它 tunable。
+TLS_TUNABLE_KEY="glibc.rtld.optional_static_tls"
+TLS_TUNABLE_VALUE="4096"
+TLS_TUNABLE_ENTRY="${TLS_TUNABLE_KEY}=${TLS_TUNABLE_VALUE}"
+
+build_tls_tunables() {
+  local raw="$1" out="" tok
+  local -a parts=()
+  if [ -n "$raw" ]; then
+    IFS=':' read -r -a parts <<< "$raw"
+  fi
+  if [ "${#parts[@]}" -gt 0 ]; then
+    for tok in "${parts[@]}"; do
+      [ -n "$tok" ] || continue
+      case "$tok" in
+        "${TLS_TUNABLE_KEY}="*) continue ;;
+      esac
+      case ":${out}:" in
+        *":${tok}:"*) continue ;;
+      esac
+      if [ -n "$out" ]; then
+        out="${out}:${tok}"
+      else
+        out="${tok}"
+      fi
+    done
+  fi
+  if [ -n "$out" ]; then
+    printf '%s:%s' "$out" "$TLS_TUNABLE_ENTRY"
+  else
+    printf '%s' "$TLS_TUNABLE_ENTRY"
+  fi
+}
+
+collect_tls_tunables() {
+  local path="$1" raw="" line val
+  if [ -f "$path" ]; then
+    while IFS= read -r line || [ -n "$line" ]; do
+      case "$line" in
+        GLIBC_TUNABLES=*)
+          val="${line#GLIBC_TUNABLES=}"
+          [ -n "$val" ] || continue
+          if [ -n "$raw" ]; then raw="${raw}:${val}"; else raw="${val}"; fi
+          ;;
+      esac
+    done < "$path"
+  fi
+  printf '%s' "$raw"
+}
+
+# ---------- 2.5) 启用时确保 GLIBC_TUNABLES 兜底 ----------
+TLS_CHANGED=0
+if [ "$ACTION" = "enable" ]; then
+  EXISTING_TUNABLES="$(collect_tls_tunables "$ENV_FILE")"
+  WANT_TUNABLES="$(build_tls_tunables "$EXISTING_TUNABLES")"
+  tmp_t="$(mktemp)"
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in
+      GLIBC_TUNABLES=*) ;;
+      *) printf '%s\n' "$line" >> "$tmp_t" ;;
+    esac
+  done < "$ENV_FILE"
+  printf 'GLIBC_TUNABLES=%s\n' "$WANT_TUNABLES" >> "$tmp_t"
+  if ! cmp -s "$tmp_t" "$ENV_FILE" 2>/dev/null; then
+    cat "$tmp_t" > "$ENV_FILE"
+    TLS_CHANGED=1
+  fi
+  rm -f "$tmp_t"
+fi
+
 # ---------- 3) 报告 ----------
 if [ "$changed" -eq 0 ]; then
   if [ "$ACTION" = "disable" ]; then
@@ -127,6 +204,10 @@ else
   else
     log "已启用：取消注释了 $changed 行"
   fi
+fi
+
+if [ "$TLS_CHANGED" = "1" ]; then
+  log "已更新 GLIBC_TUNABLES：${TLS_TUNABLE_ENTRY}"
 fi
 
 log ""
