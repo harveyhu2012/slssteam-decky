@@ -221,14 +221,75 @@ HOOK_SO="$HOST_PREFIX/usr/lib/libddnatv-hook.so"
 L1="LD_AUDIT=$HOST_HOME/libsls-shim.so"
 L2="SLSSTEAM_CONFIG_DIR=$HOST_HOME/.config/SLSsteam"
 L3="SLSSTEAM_LOG=$HOST_HOME/.SLSsteam.log"
+
+# 读取 droiddeck-env 里已有 LD_PRELOAD（含旧版 toggle 注释掉的 #LD_PRELOAD=），
+# 拼成冒号分隔字符串；所有 token 原样保留，只做去重/顺序整理。
+collect_preload_tokens() {
+  local path="$1" raw="" line val
+  if [ -f "$path" ]; then
+    while IFS= read -r line || [ -n "$line" ]; do
+      case "$line" in
+        LD_PRELOAD=*) val="${line#LD_PRELOAD=}" ;;
+        '#LD_PRELOAD='*) val="${line#\#LD_PRELOAD=}" ;;
+        *) continue ;;
+      esac
+      [ -n "$val" ] || continue
+      if [ -n "$raw" ]; then raw="${raw}:${val}"; else raw="${val}"; fi
+    done < "$path"
+  fi
+  printf '%s' "$raw"
+}
+
+# 保留既有 preload token（如 cloud_redirect.so 与未知第三方项），仅确保
+# libddnatv-hook.so 存在且排在末尾（cloud_redirect.so 必须在它之前）。
+build_preload_with_hook() {
+  local raw="$1" hook="$2" out="" tok want_hook=0 hook_seen=0
+  local -a parts=()
+  if [ -n "$hook" ] && [ -f "$hook" ]; then
+    want_hook=1
+  fi
+  if [ -n "$raw" ]; then
+    IFS=':' read -r -a parts <<< "$raw"
+  fi
+  if [ "${#parts[@]}" -gt 0 ]; then
+    for tok in "${parts[@]}"; do
+      [ -n "$tok" ] || continue
+      if [ -n "$hook" ] && [ "$tok" = "$hook" ]; then
+        want_hook=1
+        hook_seen=1
+      fi
+      case ":${out}:" in
+        *":${tok}:"*) continue ;;
+      esac
+      if [ -n "$out" ]; then
+        out="${out}:${tok}"
+      else
+        out="${tok}"
+      fi
+    done
+  fi
+  if [ "$want_hook" = "1" ] && [ "$hook_seen" = "0" ]; then
+    if [ -n "$out" ]; then
+      out="${out}:${hook}"
+    else
+      out="${hook}"
+    fi
+  fi
+  printf '%s' "$out"
+}
+
+EXISTING_PRELOAD="$(collect_preload_tokens "$ENV_FILE")"
+PRELOAD_MERGED="$(build_preload_with_hook "$EXISTING_PRELOAD" "$HOOK_SO")"
 HOOK_ADDED=0
 L4=""
-if [ -f "$HOOK_SO" ]; then
-  L4="LD_PRELOAD=$HOOK_SO"
-  HOOK_ADDED=1
-  log "检测到 libddnatv-hook.so，将写入 LD_PRELOAD：$HOOK_SO"
-else
-  log "提示：未找到 $HOOK_SO（可能不是 native userland），不写 LD_PRELOAD 行"
+if [ -n "$PRELOAD_MERGED" ]; then
+  L4="LD_PRELOAD=$PRELOAD_MERGED"
+  if printf '%s' "$PRELOAD_MERGED" | tr ':' '\n' | grep -qxF "$HOOK_SO"; then
+    HOOK_ADDED=1
+    log "检测到 libddnatv-hook.so，将写入/保留 LD_PRELOAD：$L4"
+  else
+    log "提示：未找到 $HOOK_SO（可能不是 native userland），保留现有 LD_PRELOAD：$L4"
+  fi
 fi
 
 # 0.9.0 起 DroidDeck 的 libfakeinput.so 使用更大的 initial-exec TLS；配合 LD_AUDIT 时
@@ -296,7 +357,7 @@ fi
 # 幂等写入：先删掉本项目会写的键，再统一追加，避免重复行
 if [ -f "$ENV_FILE" ]; then
   tmp="$(mktemp)"
-  grep -v -E '^(LD_AUDIT|SLSSTEAM_CONFIG_DIR|SLSSTEAM_LOG|LD_PRELOAD|GLIBC_TUNABLES)=' "$ENV_FILE" > "$tmp" || true
+  grep -v -E '^#?(LD_AUDIT|SLSSTEAM_CONFIG_DIR|SLSSTEAM_LOG|LD_PRELOAD|GLIBC_TUNABLES)=' "$ENV_FILE" > "$tmp" || true
   cat "$tmp" > "$ENV_FILE"
   rm -f "$tmp"
 fi

@@ -125,7 +125,7 @@ cd /root/.../sls-upstream/droiddeck
 ┌─ 状态 ─────────────────────────────┐
 │ ✅ 运行中                          │
 │    SLS 注入已生效（CEF 走原生 GPU）  │
-│ SLSsteam v1.0.9 ｜ build 2026...   │
+│ SLSsteam v1.0.10 ｜ build 2026...  │
 └────────────────────────────────────┘
 ┌─ 操作 ─────────────────────────────┐
 │ [ 卸载（还原原版） ]   ← 已部署时   │
@@ -203,6 +203,8 @@ const char *hook = (!has_preload && g_ddnatv_root[0] != '\0') ? ddnatv_hook_libr
 因此 `install.sh` 会检测 `$HOST_PREFIX/usr/lib/libddnatv-hook.so` 是否存在，存在才把它拼到 `LD_PRELOAD` 末尾；不存在则保持旧行为。该逻辑同时适用于 0.7.x 与 0.8.x（0.7.11 的 hook 路径同为 `usr/lib/libddnatv-hook.so`，会话初始环境原本也是「preload + hook」共存），不会破坏 0.7 版。
 
 写入后会**回读校验**：5 个键缺任何一个都直接失败；若 hook 文件存在，还会校验 `LD_PRELOAD` 确实包含 `libddnatv-hook.so`，并校验 `GLIBC_TUNABLES` 包含 `glibc.rtld.optional_static_tls=4096`，不会留下半成品。
+
+> **与其它注入插件共存**：`install.sh` / `toggle.sh` 不再整行覆盖或整行注释 `LD_PRELOAD`。写入时会保留已有 token 的顺序并去重，缺 `libddnatv-hook.so` 时追加到末尾（`cloud_redirect.so` 等其它库保持在它之前）；`toggle.sh disable` 只注释 SLS 自己的 `LD_AUDIT` / `SLSSTEAM_*`，不动 `LD_PRELOAD`；`uninstall.sh` 只移除本插件项，若 `LD_PRELOAD` 仍有其它库（例如 SFF 的 `cloud_redirect.so`）会保留 `libddnatv-hook.so`。
 
 脚本还会自动清理两个历史错误位置：`/data/data/<包名>/files/droiddeck-env` 和 `/data/data/<包名>/droiddeck-env`。
 
@@ -308,7 +310,7 @@ grep -i 'extra environment' /data/data/<包名>/files/logs/<最近会话>/app.lo
 | 命令行 | `bash ~/homebrew/plugins/slssteam-decky/uninstall.sh` |
 | 彻底清除 | 卸载后删掉 `~/.config/SLSsteam/`（配置）与插件目录 |
 
-`uninstall.sh` 会：摘掉 `droiddeck-env` 里的 4 行注入项并移除本插件加入的 `glibc.rtld.optional_static_tls`（保留其它 `GLIBC_TUNABLES` 项）、删除两个 `.so`、删除两份日志、清理 `steam.cfg` / `repaired` / `steam-channel` / 触发文件，**保留** `~/.config/SLSsteam/config.yaml`。
+`uninstall.sh` 会：摘掉 `droiddeck-env` 里的 4 行注入项并移除本插件加入的 `glibc.rtld.optional_static_tls`（保留其它 `GLIBC_TUNABLES` 项）、从 `LD_PRELOAD` 中只清理本插件相关项（保留其它 preload 库及其所需的 `libddnatv-hook.so`）、删除两个 `.so`、删除两份日志、清理 `steam.cfg` / `repaired` / `steam-channel` / 触发文件，**保留** `~/.config/SLSsteam/config.yaml`。
 
 卸载后需要完全退出并重启 Steam 会话才生效。
 

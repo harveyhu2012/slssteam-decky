@@ -89,30 +89,107 @@ do
 done
 [ -n "$ENV_FILE" ] && [ -f "$ENV_FILE" ] || die "找不到 droiddeck-env（请先点「安装 / 修复」）"
 
-# ---------- 2) 只处理本项目的 4 个键 ----------
-KEY_RE='^(LD_AUDIT|SLSSTEAM_CONFIG_DIR|SLSSTEAM_LOG|LD_PRELOAD)='
-COMMENTED_RE='^#(LD_AUDIT|SLSSTEAM_CONFIG_DIR|SLSSTEAM_LOG|LD_PRELOAD)='
+# ---------- 2) 只处理本项目的键（保留 LD_PRELOAD 里的其它库） ----------
+HOOK_SO="$HOST_PREFIX/usr/lib/libddnatv-hook.so"
+
+# 读取 droiddeck-env 里已有 LD_PRELOAD（含旧版 toggle 注释掉的 #LD_PRELOAD=），
+# 拼成冒号分隔字符串；所有 token 原样保留，只做去重/顺序整理。
+collect_preload_tokens() {
+  local path="$1" raw="" line val
+  if [ -f "$path" ]; then
+    while IFS= read -r line || [ -n "$line" ]; do
+      case "$line" in
+        LD_PRELOAD=*) val="${line#LD_PRELOAD=}" ;;
+        '#LD_PRELOAD='*) val="${line#\#LD_PRELOAD=}" ;;
+        *) continue ;;
+      esac
+      [ -n "$val" ] || continue
+      if [ -n "$raw" ]; then raw="${raw}:${val}"; else raw="${val}"; fi
+    done < "$path"
+  fi
+  printf '%s' "$raw"
+}
+
+# 保留既有 preload token（如 cloud_redirect.so 与未知第三方项），仅确保
+# libddnatv-hook.so 存在且排在末尾（cloud_redirect.so 必须在它之前）。
+build_preload_with_hook() {
+  local raw="$1" hook="$2" out="" tok want_hook=0 hook_seen=0
+  local -a parts=()
+  if [ -n "$hook" ] && [ -f "$hook" ]; then
+    want_hook=1
+  fi
+  if [ -n "$raw" ]; then
+    IFS=':' read -r -a parts <<< "$raw"
+  fi
+  if [ "${#parts[@]}" -gt 0 ]; then
+    for tok in "${parts[@]}"; do
+      [ -n "$tok" ] || continue
+      if [ -n "$hook" ] && [ "$tok" = "$hook" ]; then
+        want_hook=1
+        hook_seen=1
+      fi
+      case ":${out}:" in
+        *":${tok}:"*) continue ;;
+      esac
+      if [ -n "$out" ]; then
+        out="${out}:${tok}"
+      else
+        out="${tok}"
+      fi
+    done
+  fi
+  if [ "$want_hook" = "1" ] && [ "$hook_seen" = "0" ]; then
+    if [ -n "$out" ]; then
+      out="${out}:${hook}"
+    else
+      out="${hook}"
+    fi
+  fi
+  printf '%s' "$out"
+}
+
+PRELOAD_RAW=""
+PRELOAD_CHANGED=0
+if [ "$ACTION" = "enable" ]; then
+  PRELOAD_RAW="$(collect_preload_tokens "$ENV_FILE")"
+fi
 
 tmp="$(mktemp)"
 changed=0
 
 while IFS= read -r line || [ -n "$line" ]; do
   if [ "$ACTION" = "disable" ]; then
-    if printf '%s' "$line" | grep -qE "$KEY_RE"; then
+    # 只注释 SLS 自己的 3 个键；LD_PRELOAD 可能含 cloud_redirect.so / 第三方项，
+    # 整行注释会误伤它们（hook 本身也是 DroidDeck 需要的），因此保持原样。
+    if printf '%s' "$line" | grep -qE '^(LD_AUDIT|SLSSTEAM_CONFIG_DIR|SLSSTEAM_LOG)='; then
       printf '#%s\n' "$line" >> "$tmp"
       changed=$((changed + 1))
     else
       printf '%s\n' "$line" >> "$tmp"
     fi
   else
-    if printf '%s' "$line" | grep -qE "$COMMENTED_RE"; then
+    if printf '%s' "$line" | grep -qE '^#(LD_AUDIT|SLSSTEAM_CONFIG_DIR|SLSSTEAM_LOG)='; then
       printf '%s\n' "${line#\#}" >> "$tmp"
       changed=$((changed + 1))
+    elif printf '%s' "$line" | grep -qE '^(LD_AUDIT|SLSSTEAM_CONFIG_DIR|SLSSTEAM_LOG)='; then
+      printf '%s\n' "$line" >> "$tmp"
+    elif printf '%s' "$line" | grep -qE '^#?LD_PRELOAD='; then
+      : # 旧行先跳过，下面统一写回合并后的 LD_PRELOAD
     else
       printf '%s\n' "$line" >> "$tmp"
     fi
   fi
 done < "$ENV_FILE"
+
+if [ "$ACTION" = "enable" ]; then
+  PRELOAD_MERGED="$(build_preload_with_hook "$PRELOAD_RAW" "$HOOK_SO")"
+  if [ -n "$PRELOAD_MERGED" ]; then
+    printf 'LD_PRELOAD=%s\n' "$PRELOAD_MERGED" >> "$tmp"
+  fi
+  if [ "$PRELOAD_MERGED" != "$PRELOAD_RAW" ]; then
+    PRELOAD_CHANGED=1
+  fi
+fi
 
 cat "$tmp" > "$ENV_FILE"
 rm -f "$tmp"
@@ -208,6 +285,9 @@ fi
 
 if [ "$TLS_CHANGED" = "1" ]; then
   log "已更新 GLIBC_TUNABLES：${TLS_TUNABLE_ENTRY}"
+fi
+if [ "$PRELOAD_CHANGED" = "1" ]; then
+  log "已更新 LD_PRELOAD（保留其它库，确保 libddnatv-hook.so 存在）：${PRELOAD_MERGED}"
 fi
 
 log ""

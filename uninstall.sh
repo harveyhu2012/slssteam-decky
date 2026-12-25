@@ -78,10 +78,54 @@ if [ -n "$HOST_PREFIX" ]; then
     ENV_FILE="/data/data/$PKG/files/droiddeck-env"
   fi
   if [ -n "$ENV_FILE" ] && [ -f "$ENV_FILE" ]; then
+    # 先收集所有 LD_PRELOAD token（含旧版 toggle 注释掉的 #LD_PRELOAD=），
+    # 移除 libddnatv-hook.so 后若还有其它库（如 cloud_redirect.so），必须保留 hook，
+    # 否则 DroidDeck 的 env.c 看到用户 LD_PRELOAD 存在就不再自动补 hook。
+    PRELOAD_RAW=""
+    while IFS= read -r line || [ -n "$line" ]; do
+      case "$line" in
+        LD_PRELOAD=*) val="${line#LD_PRELOAD=}" ;;
+        '#LD_PRELOAD='*) val="${line#\#LD_PRELOAD=}" ;;
+        *) continue ;;
+      esac
+      [ -n "$val" ] || continue
+      if [ -n "$PRELOAD_RAW" ]; then PRELOAD_RAW="${PRELOAD_RAW}:${val}"; else PRELOAD_RAW="${val}"; fi
+    done < "$ENV_FILE"
+    OUT_PRELOAD=""
+    HOOK_TOKEN=""
+    HAS_OTHER=0
+    parts=()
+    if [ -n "$PRELOAD_RAW" ]; then
+      IFS=':' read -r -a parts <<< "$PRELOAD_RAW"
+    fi
+    if [ "${#parts[@]}" -gt 0 ]; then
+      for tok in "${parts[@]}"; do
+        [ -n "$tok" ] || continue
+        case "$tok" in
+          */libddnatv-hook.so|libddnatv-hook.so)
+            [ -n "$HOOK_TOKEN" ] || HOOK_TOKEN="$tok"
+            continue
+            ;;
+        esac
+        case ":${OUT_PRELOAD}:" in
+          *":${tok}:"*) continue ;;
+        esac
+        HAS_OTHER=1
+        if [ -n "$OUT_PRELOAD" ]; then OUT_PRELOAD="${OUT_PRELOAD}:${tok}"; else OUT_PRELOAD="${tok}"; fi
+      done
+    fi
+    FINAL_PRELOAD=""
+    if [ "$HAS_OTHER" = "1" ]; then
+      [ -n "$HOOK_TOKEN" ] || HOOK_TOKEN="$HOST_PREFIX/usr/lib/libddnatv-hook.so"
+      FINAL_PRELOAD="${OUT_PRELOAD}:${HOOK_TOKEN}"
+    fi
     tmp="$(mktemp)"
     while IFS= read -r line || [ -n "$line" ]; do
       case "$line" in
-        LD_AUDIT=*|SLSSTEAM_CONFIG_DIR=*|SLSSTEAM_LOG=*|LD_PRELOAD=*)
+        LD_AUDIT=*|SLSSTEAM_CONFIG_DIR=*|SLSSTEAM_LOG=*|'#LD_AUDIT='*|'#SLSSTEAM_CONFIG_DIR='*|'#SLSSTEAM_LOG='*)
+          continue
+          ;;
+        LD_PRELOAD=*|'#LD_PRELOAD='*)
           continue
           ;;
         GLIBC_TUNABLES=*)
@@ -109,6 +153,9 @@ if [ -n "$HOST_PREFIX" ]; then
           ;;
       esac
     done < "$ENV_FILE"
+    if [ -n "$FINAL_PRELOAD" ]; then
+      printf 'LD_PRELOAD=%s\n' "$FINAL_PRELOAD" >> "$tmp"
+    fi
     cat "$tmp" > "$ENV_FILE"
     rm -f "$tmp"
     log "已从 droiddeck-env 摘除注入项：$ENV_FILE"
